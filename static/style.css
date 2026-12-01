@@ -1969,6 +1969,7 @@ details.disclosure.sso-edit { margin: 0 0 6px; }
 .row { display: flex; align-items: center; gap: 10px; }
 .row-tight { display: flex; align-items: center; gap: 6px; }
 .row-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.row-wrap[hidden] { display: none; }
 .grow { flex: 1 1 auto; min-width: 0; }
 .spacer { margin-left: auto; }
 .split {

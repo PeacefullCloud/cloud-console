@@ -572,6 +572,7 @@
   syncCustomPlan();
   syncInstanceType();
   syncCreateSummary();
+  setupBackupDestinationForm();
 
   // Application images are container-only; disable the VM option while the
   // apps platform is selected. The server validates this regardless.
@@ -595,5 +596,39 @@
     if (hint) {
       hint.textContent = "Application images run as containers only; operating systems run as either type.";
     }
+  }
+
+  // The destination form serves S3, SFTP and local repositories. Show only the
+  // credentials that apply to the selected kind, including the known_hosts
+  // field that SFTP uses for strict host key verification.
+  function setupBackupDestinationForm() {
+    var form = document.getElementById("destination-form");
+    var kind = document.getElementById("destination-kind");
+    if (!form || !kind) {
+      return;
+    }
+    var s3Fields = document.getElementById("destination-s3-fields");
+    var sftpFields = document.getElementById("destination-sftp-fields");
+    var repoURL = document.getElementById("destination-repo-url");
+    var hint = document.getElementById("destination-hint");
+    var placeholders = {
+      s3: "s3:https://endpoint/bucket/prefix",
+      sftp: "sftp:user@host:22/backups",
+      local: "/absolute/path/on/host"
+    };
+    var hints = {
+      s3: "S3-compatible storage needs no SSH key. Access key and secret are optional when the endpoint provides credentials another way.",
+      sftp: "Enter the SFTP password for accounts that do not support keys (e.g. Hetzner Storage Box). Leave it blank and an Ed25519 keypair is generated instead — paste its public key into authorized_keys. A known_hosts entry enables strict host key checking.",
+      local: "Local destinations are restricted to administrators and store backups on the console host filesystem."
+    };
+    function sync() {
+      var value = kind.value;
+      if (s3Fields) { s3Fields.hidden = value !== "s3"; }
+      if (sftpFields) { sftpFields.hidden = value !== "sftp"; }
+      if (repoURL && placeholders[value]) { repoURL.placeholder = placeholders[value]; }
+      if (hint && hints[value]) { hint.textContent = hints[value]; }
+    }
+    kind.addEventListener("change", sync);
+    sync();
   }
 })();

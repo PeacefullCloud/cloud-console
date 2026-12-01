@@ -32,28 +32,34 @@
     </div>
 
     {{if canWrite .User}}
-    <form method="post" action="/backups/destinations" class="mt-12">
+    <form method="post" action="/backups/destinations" class="mt-12" id="destination-form">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <div class="row-wrap">
         <input type="text" name="name" placeholder="Destination name (e.g. Hetzner Box)" required style="flex:1 1 180px">
-        <select name="kind" style="flex:0 0 110px">
+        <select name="kind" id="destination-kind" style="flex:0 0 110px">
           <option value="s3">S3</option>
           <option value="sftp">SFTP</option>
           {{if canAdmin .User}}<option value="local">Local</option>{{end}}
         </select>
-        <input type="text" name="repo_url" placeholder="s3:https://endpoint/bucket/prefix or sftp:user@host:23/backups" required style="flex:2 1 300px">
+        <input type="text" name="repo_url" id="destination-repo-url" placeholder="s3:https://endpoint/bucket/prefix" required style="flex:2 1 300px">
         <input type="password" name="repo_password" placeholder="Repository encryption password" required style="flex:1 1 180px">
       </div>
-      <div class="row-wrap mt-8">
-        <input type="text" name="s3_access_key" placeholder="S3 Access Key (if S3)" style="flex:1 1 150px">
-        <input type="password" name="s3_secret_key" placeholder="S3 Secret Key (if S3)" style="flex:1 1 150px">
+      <div class="row-wrap mt-8" id="destination-s3-fields">
+        <input type="text" name="s3_access_key" placeholder="S3 Access Key" style="flex:1 1 150px">
+        <input type="password" name="s3_secret_key" placeholder="S3 Secret Key" style="flex:1 1 150px">
         <input type="text" name="s3_region" placeholder="S3 Region (optional)" style="flex:0 1 130px">
+      </div>
+      <div class="row-wrap mt-8" id="destination-sftp-fields" hidden>
+        <input type="password" name="sftp_password" placeholder="SFTP password (blank = generate SSH key)" autocomplete="new-password" style="flex:1 1 240px">
+        <input type="text" name="ssh_known_hosts" placeholder="SSH known_hosts entry (optional, enables strict host key checking)" style="flex:1 1 340px">
+      </div>
+      <div class="row-wrap mt-8">
         <input type="number" name="keep_last" value="7" min="1" title="Keep last N snapshots" style="width:70px">
         <input type="number" name="keep_daily" value="7" min="0" title="Keep daily snapshots" style="width:70px">
         <input type="number" name="keep_weekly" value="4" min="0" title="Keep weekly snapshots" style="width:70px">
         <button class="btn btn-primary" type="submit">Add destination</button>
       </div>
-      <p class="hint mt-8">For SFTP destinations, an Ed25519 SSH keypair is generated automatically; paste its public key into your storage server's <code>authorized_keys</code>.</p>
+      <p class="hint mt-8" id="destination-hint">For SFTP destinations, an Ed25519 SSH keypair is generated automatically; paste its public key into your storage server's <code>authorized_keys</code>.</p>
     </form>
     {{end}}
 

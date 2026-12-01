@@ -205,6 +205,7 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 		S3SecretKey:   strings.TrimSpace(r.FormValue("s3_secret_key")),
 		S3Region:      strings.TrimSpace(r.FormValue("s3_region")),
 		SSHKnownHosts: strings.TrimSpace(r.FormValue("ssh_known_hosts")),
+		SFTPPassword:  r.FormValue("sftp_password"),
 		KeepLast:      keepLast,
 		KeepDaily:     keepDaily,
 		KeepWeekly:    keepWeekly,
@@ -216,7 +217,8 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if kind == "sftp" {
+	if kind == "sftp" && dest.SFTPPassword == "" {
+		// Password-based SFTP (e.g. Hetzner Storage Box) needs no keypair.
 		pub, priv, _, err := sshkeys.Generate("cloud-console-restic-" + user.Username)
 		if err != nil {
 			s.finish(w, r, "/backups", err, "")
@@ -230,7 +232,11 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 	s.App.Activity.Record(user.Username, "Add backup destination", name, kind, err)
 	msg := "Backup destination " + name + " added."
 	if kind == "sftp" && err == nil {
-		msg = "SFTP destination " + name + " added. Copy its SSH public key into your storage server's authorized_keys."
+		if dest.SFTPPassword != "" {
+			msg = "SFTP destination " + name + " added using password authentication."
+		} else {
+			msg = "SFTP destination " + name + " added. Copy its SSH public key into your storage server's authorized_keys."
+		}
 	}
 	s.finish(w, r, "/backups", err, msg)
 }

@@ -50,17 +50,17 @@ func TestDestinationSecretsAndTenantScope(t *testing.T) {
 	}
 
 	id, err := db.CreateBackupDestination(&models.BackupDestination{
-		UserID:        u1.ID,
-		Name:          "alice-s3",
-		Kind:          "s3",
-		RepoURL:       "s3:https://s3.example.com/bucket",
-		RepoPassword:  "super-secret-repo-pass",
-		S3AccessKey:   "AKIA123",
-		S3SecretKey:   "s3-secret-xyz",
-		S3Region:      "eu-central-1",
-		KeepLast:      5,
-		KeepDaily:     7,
-		KeepWeekly:    4,
+		UserID:       u1.ID,
+		Name:         "alice-s3",
+		Kind:         "s3",
+		RepoURL:      "s3:https://s3.example.com/bucket",
+		RepoPassword: "super-secret-repo-pass",
+		S3AccessKey:  "AKIA123",
+		S3SecretKey:  "s3-secret-xyz",
+		S3Region:     "eu-central-1",
+		KeepLast:     5,
+		KeepDaily:    7,
+		KeepWeekly:   4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -130,14 +130,37 @@ func TestParseSFTPRepoAndKeyOpts(t *testing.T) {
 		SSHPrivateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n",
 		SSHKnownHosts: "box.example.com ssh-ed25519 AAAA",
 	}
-	opts, cleanup, err := prepareSFTPOpts(dest)
+	opts, env, cleanup, err := prepareSFTPOpts(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(opts) != 2 || opts[0] != "-o" || !strings.Contains(opts[1], "sftp.command=ssh -i ") || !strings.Contains(opts[1], "-p 23 -- u12345@box.example.com -s sftp") {
 		t.Fatalf("unexpected sftp opts: %#v", opts)
 	}
+	if len(env) != 0 {
+		t.Fatalf("key auth should not need askpass env: %#v", env)
+	}
 	cleanup()
+
+	// Password auth must not reference a private key and must provide an
+	// askpass helper through the environment instead.
+	passDest := &models.BackupDestination{
+		Kind:         "sftp",
+		RepoURL:      "sftp:u12345@box.example.com:23/backups",
+		SFTPPassword: "box password",
+	}
+	opts, env, cleanup, err = prepareSFTPOpts(passDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if strings.Contains(opts[1], "-i ") || !strings.Contains(opts[1], "PreferredAuthentications=password") {
+		t.Fatalf("unexpected password sftp opts: %#v", opts)
+	}
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "SSH_ASKPASS=") || !strings.Contains(joined, "SSH_ASKPASS_REQUIRE=force") {
+		t.Fatalf("missing askpass env: %#v", env)
+	}
 }
 
 func TestResticAutoInitPruneAndCheck(t *testing.T) {

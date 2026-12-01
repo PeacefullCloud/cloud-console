@@ -231,6 +231,7 @@ type BackupDestination struct {
 	SSHPrivateKey   string // decrypted in memory, sealed in DB
 	SSHPublicKey    string
 	SSHKnownHosts   string
+	SFTPPassword    string // decrypted in memory, sealed in DB; alternative to SSH key auth
 	KeepLast        int
 	KeepDaily       int
 	KeepWeekly      int

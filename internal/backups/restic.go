@@ -263,40 +263,78 @@ func parseSFTPRepo(repoURL string) (userHost, port string, err error) {
 	return userHost, port, nil
 }
 
-// prepareSFTPOpts writes an isolated 0600 Ed25519 private key (and optional
-// known_hosts) to a temporary directory and returns `-o sftp.command=...`.
-func prepareSFTPOpts(dest *models.BackupDestination) ([]string, func(), error) {
-	if dest.Kind != "sftp" || dest.SSHPrivateKey == "" {
-		return nil, func() {}, nil
+// prepareSFTPOpts prepares the isolated SSH environment for a restic SFTP
+// repository and returns `-o sftp.command=...` plus any extra environment
+// variables the spawned ssh needs. A destination authenticates either with a
+// generated Ed25519 key or with a password (used by e.g. Hetzner Storage Box).
+//
+// Password auth uses OpenSSH's SSH_ASKPASS mechanism so no interactive TTY or
+// external helper such as sshpass is required. The password lives only in a
+// 0600 file inside a PrivateTmp-style temporary directory that is removed as
+// soon as the restic command finishes.
+func prepareSFTPOpts(dest *models.BackupDestination) ([]string, []string, func(), error) {
+	if dest.Kind != "sftp" {
+		return nil, nil, func() {}, nil
 	}
 	userHost, port, err := parseSFTPRepo(dest.RepoURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	tmpDir, err := os.MkdirTemp("", "cloud-console-restic-ssh-*")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 
-	keyPath := filepath.Join(tmpDir, "id_ed25519")
-	if err := os.WriteFile(keyPath, []byte(dest.SSHPrivateKey), 0o600); err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-
-	args := []string{
-		"ssh",
-		"-i", keyPath,
-		"-o", "BatchMode=yes",
-		"-o", "IdentitiesOnly=yes",
+	var args []string
+	var extraEnv []string
+	if password := dest.SFTPPassword; password != "" {
+		passPath := filepath.Join(tmpDir, "password")
+		if err := os.WriteFile(passPath, []byte(password), 0o600); err != nil {
+			cleanup()
+			return nil, nil, nil, err
+		}
+		askPath := filepath.Join(tmpDir, "askpass.sh")
+		script := "#!/bin/sh\ncat " + strconv.Quote(passPath) + "\n"
+		if err := os.WriteFile(askPath, []byte(script), 0o700); err != nil {
+			cleanup()
+			return nil, nil, nil, err
+		}
+		args = []string{
+			"ssh",
+			"-o", "BatchMode=no",
+			"-o", "PreferredAuthentications=password,keyboard-interactive",
+			"-o", "PubkeyAuthentication=no",
+			"-o", "NumberOfPasswordPrompts=1",
+		}
+		extraEnv = []string{
+			"SSH_ASKPASS=" + askPath,
+			"SSH_ASKPASS_REQUIRE=force",
+			"DISPLAY=:0",
+		}
+	} else {
+		if dest.SSHPrivateKey == "" {
+			cleanup()
+			return nil, nil, nil, errors.New("SFTP destination requires a password or an SSH private key")
+		}
+		keyPath := filepath.Join(tmpDir, "id_ed25519")
+		if err := os.WriteFile(keyPath, []byte(dest.SSHPrivateKey), 0o600); err != nil {
+			cleanup()
+			return nil, nil, nil, err
+		}
+		args = []string{
+			"ssh",
+			"-i", keyPath,
+			"-o", "BatchMode=yes",
+			"-o", "IdentitiesOnly=yes",
+		}
 	}
 	if strings.TrimSpace(dest.SSHKnownHosts) != "" {
 		khPath := filepath.Join(tmpDir, "known_hosts")
 		if err := os.WriteFile(khPath, []byte(dest.SSHKnownHosts+"\n"), 0o600); err != nil {
 			cleanup()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		args = append(args, "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+khPath)
 	} else {
@@ -307,7 +345,7 @@ func prepareSFTPOpts(dest *models.BackupDestination) ([]string, func(), error) {
 	}
 	args = append(args, "--", userHost, "-s", "sftp")
 
-	return []string{"-o", "sftp.command=" + strings.Join(args, " ")}, cleanup, nil
+	return []string{"-o", "sftp.command=" + strings.Join(args, " ")}, extraEnv, cleanup, nil
 }
 
 func mapResticError(err error, stderr string) error {
@@ -347,7 +385,7 @@ func (s *Service) runRestic(ctx context.Context, dest *models.BackupDestination,
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return nil, err
 	}
-	sftpOpts, cleanup, err := prepareSFTPOpts(dest)
+	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +395,7 @@ func (s *Service) runRestic(ctx context.Context, dest *models.BackupDestination,
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, s.resticExecutable(), fullArgs...)
-	cmd.Env = s.buildResticEnv(dest, instanceName)
+	cmd.Env = append(s.buildResticEnv(dest, instanceName), sftpEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -579,7 +617,7 @@ func (s *Service) handleResticBackup(ctx context.Context, job *models.Job) error
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return err
 	}
-	sftpOpts, cleanup, err := prepareSFTPOpts(dest)
+	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
 	if err != nil {
 		return err
 	}
@@ -592,7 +630,7 @@ func (s *Service) handleResticBackup(ctx context.Context, job *models.Job) error
 	args = append(args, "backup", "--stdin", "--stdin-filename", p.Instance+".tar", "--json")
 
 	cmd := exec.CommandContext(resticCtx, s.resticExecutable(), args...)
-	cmd.Env = s.buildResticEnv(dest, p.Instance)
+	cmd.Env = append(s.buildResticEnv(dest, p.Instance), sftpEnv...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdin = pr
@@ -682,7 +720,7 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return err
 	}
-	sftpOpts, cleanup, err := prepareSFTPOpts(dest)
+	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
 	if err != nil {
 		return err
 	}
@@ -692,7 +730,7 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 	args = append(args, "dump", p.SnapshotID, p.SourceInstance+".tar")
 
 	cmd := exec.CommandContext(ctx, s.resticExecutable(), args...)
-	cmd.Env = s.buildResticEnv(dest, p.SourceInstance)
+	cmd.Env = append(s.buildResticEnv(dest, p.SourceInstance), sftpEnv...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw

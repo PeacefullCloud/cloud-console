@@ -23,17 +23,21 @@ func (d *DB) CreateBackupDestination(dest *models.BackupDestination) (int64, err
 	if err != nil {
 		return 0, err
 	}
+	sealedSFTPPass, err := d.sealSecret(dest.SFTPPassword)
+	if err != nil {
+		return 0, err
+	}
 
 	res, err := d.sql.Exec(`
 		INSERT INTO backup_destinations (
 			user_id, name, kind, repo_url, repo_password,
 			s3_access_key, s3_secret_key, s3_region,
-			ssh_private_key, ssh_public_key, ssh_known_hosts,
+			ssh_private_key, ssh_public_key, ssh_known_hosts, sftp_password,
 			keep_last, keep_daily, keep_weekly
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		dest.UserID, dest.Name, dest.Kind, dest.RepoURL, sealedPass,
 		dest.S3AccessKey, sealedS3, dest.S3Region,
-		sealedSSH, dest.SSHPublicKey, dest.SSHKnownHosts,
+		sealedSSH, dest.SSHPublicKey, dest.SSHKnownHosts, sealedSFTPPass,
 		dest.KeepLast, dest.KeepDaily, dest.KeepWeekly,
 	)
 	if err != nil {
@@ -51,7 +55,7 @@ func (d *DB) GetBackupDestination(id int64) (*models.BackupDestination, error) {
 	row := d.sql.QueryRow(`
 		SELECT id, user_id, name, kind, repo_url, repo_password,
 		       s3_access_key, s3_secret_key, s3_region,
-		       ssh_private_key, ssh_public_key, ssh_known_hosts,
+		       ssh_private_key, ssh_public_key, ssh_known_hosts, sftp_password,
 		       keep_last, keep_daily, keep_weekly,
 		       last_checked_at, last_check_status, created_at
 		FROM backup_destinations WHERE id = ?`, id)
@@ -67,7 +71,7 @@ func (d *DB) ListBackupDestinationsScoped(scope models.Scope) ([]models.BackupDe
 		rows, err = d.sql.Query(`
 			SELECT id, user_id, name, kind, repo_url, repo_password,
 			       s3_access_key, s3_secret_key, s3_region,
-			       ssh_private_key, ssh_public_key, ssh_known_hosts,
+			       ssh_private_key, ssh_public_key, ssh_known_hosts, sftp_password,
 			       keep_last, keep_daily, keep_weekly,
 			       last_checked_at, last_check_status, created_at
 			FROM backup_destinations ORDER BY created_at DESC`)
@@ -75,7 +79,7 @@ func (d *DB) ListBackupDestinationsScoped(scope models.Scope) ([]models.BackupDe
 		rows, err = d.sql.Query(`
 			SELECT id, user_id, name, kind, repo_url, repo_password,
 			       s3_access_key, s3_secret_key, s3_region,
-			       ssh_private_key, ssh_public_key, ssh_known_hosts,
+			       ssh_private_key, ssh_public_key, ssh_known_hosts, sftp_password,
 			       keep_last, keep_daily, keep_weekly,
 			       last_checked_at, last_check_status, created_at
 			FROM backup_destinations WHERE user_id = ? ORDER BY created_at DESC`, scope.UserID)
@@ -113,12 +117,12 @@ func (d *DB) UpdateBackupDestinationCheck(id int64, status string, checkedAt tim
 
 func (d *DB) scanBackupDestination(s rowScanner) (*models.BackupDestination, error) {
 	var dest models.BackupDestination
-	var sealedPass, sealedS3, sealedSSH string
+	var sealedPass, sealedS3, sealedSSH, sealedSFTPPass string
 	var checkedAt sql.NullTime
 	err := s.Scan(
 		&dest.ID, &dest.UserID, &dest.Name, &dest.Kind, &dest.RepoURL, &sealedPass,
 		&dest.S3AccessKey, &sealedS3, &dest.S3Region,
-		&sealedSSH, &dest.SSHPublicKey, &dest.SSHKnownHosts,
+		&sealedSSH, &dest.SSHPublicKey, &dest.SSHKnownHosts, &sealedSFTPPass,
 		&dest.KeepLast, &dest.KeepDaily, &dest.KeepWeekly,
 		&checkedAt, &dest.LastCheckStatus, &dest.CreatedAt,
 	)
@@ -136,6 +140,9 @@ func (d *DB) scanBackupDestination(s rowScanner) (*models.BackupDestination, err
 		return nil, err
 	}
 	if dest.SSHPrivateKey, err = d.openSecret(sealedSSH); err != nil {
+		return nil, err
+	}
+	if dest.SFTPPassword, err = d.openSecret(sealedSFTPPass); err != nil {
 		return nil, err
 	}
 	return &dest, nil
