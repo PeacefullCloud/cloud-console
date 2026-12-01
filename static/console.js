@@ -192,6 +192,19 @@
       e.preventDefault();
       e.stopPropagation();
       pasteFromClipboard();
+      return;
+    }
+    // Shift+PageUp/PageDown scroll the scrollback buffer instead of sending a
+    // navigation sequence to the shell. Plain arrow keys must stay with the
+    // shell for command-line editing, so they are deliberately not intercepted.
+    if (e.shiftKey && !mod && !e.altKey && (e.key === "PageUp" || e.key === "PageDown")) {
+      var before = host.scrollTop;
+      var step = Math.max(120, host.clientHeight - 24);
+      host.scrollTop = Math.max(0, host.scrollTop + (e.key === "PageUp" ? -step : step));
+      if (host.scrollTop !== before) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   }, true);
 

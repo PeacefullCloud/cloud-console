@@ -200,6 +200,13 @@ func (s *Service) viewOf(p models.SSOProvider) ProviderView {
 	}
 }
 
+// validClientID rejects values that are clearly a pasted URL rather than the
+// raw client ID. Providers display IDs without a scheme; sending "https://..."
+// makes Google (and most IdPs) answer with a generic invalid_client error.
+func validClientID(id string) bool {
+	return id != "" && !strings.Contains(id, "://") && !strings.ContainsAny(id, " \t\r\n")
+}
+
 // SaveProvider validates, encrypts and stores a provider, checking issuer
 // discovery immediately so typos fail fast with a clear message.
 func (s *Service) SaveProvider(in ProviderInput) (*models.SSOProvider, error) {
@@ -220,6 +227,9 @@ func (s *Service) SaveProvider(in ProviderInput) (*models.SSOProvider, error) {
 	clientID := strings.TrimSpace(in.ClientID)
 	if clientID == "" {
 		return nil, errors.New("client ID is required")
+	}
+	if !validClientID(clientID) {
+		return nil, errors.New("client ID must be copied exactly as shown by the provider — no https:// prefix or embedded whitespace")
 	}
 
 	switch in.DefaultRole {
@@ -441,6 +451,10 @@ func (s *Service) Callback(ctx context.Context, providerID int64, code, state st
 	token, err := oauthCfg.Exchange(ctx, strings.TrimSpace(code),
 		oauth2.VerifierOption(st.verifier))
 	if err != nil {
+		// Keep the caller-facing message generic (IdP errors can echo request
+		// details) but log the underlying cause so misconfigured secrets and
+		// redirect URIs are diagnosable.
+		s.log.Warn("oauth token exchange failed", "provider", p.ID, "err", err)
 		return nil, errors.New("could not complete the sign-in with the provider")
 	}
 

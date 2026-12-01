@@ -2222,7 +2222,10 @@ body.console-window {
 #terminal {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  /* Do not set overflow here: wterm owns it. An ID selector would override
+     .wterm.has-scrollback { overflow-y: auto } and make scrollback unusable. */
+  user-select: text;
+  -webkit-user-select: text;
   --term-bg: #0b1630;
   --term-fg: #d7e3ff;
   --term-cursor: #8fd0ff;

@@ -48,6 +48,16 @@ func TestRenderIsDeterministic(t *testing.T) {
 	}
 }
 
+// A `bind` directive moves a site into its own listener, which shadows the
+// wildcard :443 server and makes every other site on the host unreachable.
+func TestRenderNeverBindsSites(t *testing.T) {
+	m := newManager(&config.Config{CaddyConfigPath: "/x", BaseURL: "https://console.example.com"})
+	out := m.Render([]Route{{Domain: "app.example.com", Upstream: "10.10.0.123:8080"}})
+	if strings.Contains(out, "\tbind ") {
+		t.Errorf("generated Caddyfile contains a bind directive:\n%s", out)
+	}
+}
+
 func TestSyncWritesFileAfterAdminAPIAccepts(t *testing.T) {
 	var loads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

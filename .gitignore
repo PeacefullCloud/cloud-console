@@ -1,5 +1,7 @@
 # Build output
 /cloud-console
+/cloud-console-*
+*.linux-amd64
 /dist/
 *.exe
 

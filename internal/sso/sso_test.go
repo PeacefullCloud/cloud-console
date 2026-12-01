@@ -5,6 +5,28 @@ import (
 	"testing"
 )
 
+func TestValidClientID(t *testing.T) {
+	for _, id := range []string{
+		"188528823014-abc.apps.googleusercontent.com",
+		"my-client-id",
+	} {
+		if !validClientID(id) {
+			t.Errorf("expected %q to be a valid client ID", id)
+		}
+	}
+	for _, id := range []string{
+		"https://188528823014-abc.apps.googleusercontent.com",
+		"http://localhost/client",
+		"abc def",
+		"abc\tdef",
+		"",
+	} {
+		if validClientID(id) {
+			t.Errorf("expected %q to be rejected", id)
+		}
+	}
+}
+
 func TestCryptoRoundTrip(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {

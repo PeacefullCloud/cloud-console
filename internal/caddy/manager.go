@@ -93,9 +93,12 @@ func (m *Manager) Render(routes []Route) string {
 		seen[r.Domain] = true
 
 		fmt.Fprintf(&b, "\n%s {\n", r.Domain)
-		if ip := detectLANIP(); ip != "" {
-			fmt.Fprintf(&b, "\tbind %s\n", ip)
-		}
+		// Never emit `bind` here. Caddy puts sites with a bind directive into a
+		// separate server listening only on that address. On a host with other
+		// sites on :443, that specific listener shadows the wildcard one, so
+		// the console (and every other site) stops matching any route and
+		// Caddy returns an empty 200 response. All sites must stay on :443 and
+		// be selected by their Host header.
 		b.WriteString("\tencode zstd gzip\n")
 		fmt.Fprintf(&b, "\treverse_proxy %s {\n", r.Upstream)
 		b.WriteString("\t\theader_up Host {upstream_hostport}\n")
@@ -145,56 +148,6 @@ func isVirtualInterface(name string) bool {
 		}
 	}
 	return false
-}
-
-// detectLANIP returns the host's primary non-virtual IPv4 address (preferring a
-// public IPv4 on a physical interface if present, otherwise the physical LAN
-// IPv4), so Caddy never binds to incusbr0 or link-local addresses.
-func detectLANIP() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
-	var lanFallback string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if isVirtualInterface(iface.Name) {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			ip4 := ip.To4()
-			if ip4 == nil || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() {
-				continue
-			}
-			if cgnat != nil && cgnat.Contains(ip4) {
-				continue
-			}
-			if !ip4.IsPrivate() {
-				return ip4.String()
-			}
-			if lanFallback == "" {
-				lanFallback = ip4.String()
-			}
-		}
-	}
-	return lanFallback
 }
 
 // ConsoleHost is the hostname the console itself is served on through Caddy,
