@@ -57,6 +57,7 @@ type resticRestorePayload struct {
 	SourceInstance string `json:"source_instance"`
 	TargetInstance string `json:"target_instance"`
 	SnapshotID     string `json:"snapshot_id"`
+	FailIfExists   bool   `json:"fail_if_exists,omitempty"`
 }
 
 type resticMaintenancePayload struct {
@@ -742,7 +743,7 @@ func (s *Service) checkRestoreQuota(ctx context.Context, ownerID int64, targetIn
 		}
 		if activeJobs, err := s.app.DB.ListActiveJobs(); err == nil {
 			for _, j := range activeJobs {
-				if (j.Kind == "instance.create" || j.Kind == JobResticRestore) && j.Target != "" {
+				if (j.Kind == "instance.create" || j.Kind == JobResticRestore || j.Kind == JobRestore) && j.Target != "" {
 					names[j.Target] = true
 				}
 			}
@@ -762,12 +763,12 @@ func (s *Service) checkRestoreQuota(ctx context.Context, ownerID int64, targetIn
 			if err != nil {
 				return fmt.Errorf("could not count the owner's instances: %w", err)
 			}
-			// Also count any in-flight Restic restores for this owner whose
-			// target does not already have a console metadata row.
+			// Also count any in-flight restores for this owner whose target
+			// does not already have a console metadata row.
 			if activeJobs, err := s.app.DB.ListActiveJobs(); err == nil {
 				seen := map[string]bool{}
 				for _, j := range activeJobs {
-					if j.Kind == JobResticRestore && j.OwnerID == ownerID && j.Target != "" && !seen[j.Target] {
+					if (j.Kind == JobResticRestore || j.Kind == JobRestore) && j.OwnerID == ownerID && j.Target != "" && !seen[j.Target] {
 						seen[j.Target] = true
 						if _, merr := s.app.DB.GetInstanceMeta(j.Target); merr != nil {
 							used++
@@ -786,6 +787,13 @@ func (s *Service) checkRestoreQuota(ctx context.Context, ownerID int64, targetIn
 // EnqueueResticRestore schedules a streaming restore from Restic directly into
 // Incus.
 func (s *Service) EnqueueResticRestore(username string, snapshotRowID int64, targetInstance string) (*models.Job, error) {
+	return s.EnqueueResticRestoreOpts(username, snapshotRowID, targetInstance, false)
+}
+
+// EnqueueResticRestoreOpts schedules a streaming restore from Restic directly
+// into Incus. When failIfExists is true, the worker refuses to overwrite an
+// existing instance with the same target name.
+func (s *Service) EnqueueResticRestoreOpts(username string, snapshotRowID int64, targetInstance string, failIfExists bool) (*models.Job, error) {
 	snap, err := s.app.DB.GetResticSnapshot(snapshotRowID)
 	if err != nil {
 		return nil, ErrNotFound
@@ -805,6 +813,7 @@ func (s *Service) EnqueueResticRestore(username string, snapshotRowID int64, tar
 		SourceInstance: sourceInstance,
 		TargetInstance: targetInstance,
 		SnapshotID:     snap.SnapshotID,
+		FailIfExists:   failIfExists,
 	})
 	if err != nil {
 		return nil, err
@@ -1159,7 +1168,7 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 		dumpErrCh <- werr
 	}()
 
-	outcome, restoreErr := restoreInstance(ctx, s.app.Incus, p.TargetInstance, pr, func(pct int, msg string) {
+	outcome, restoreErr := restoreInstanceOpts(ctx, s.app.Incus, p.TargetInstance, pr, p.FailIfExists, func(pct int, msg string) {
 		s.app.Jobs.Progress(job.ID, pct, msg)
 	})
 	_ = pr.Close()
@@ -1174,21 +1183,12 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 	if outcome.StartErr != nil {
 		s.app.Log.Warn("restored instance did not start", "instance", p.TargetInstance, "err", outcome.StartErr)
 	}
-	// If the instance had been deleted before this restore, recreate its
-	// console ownership record so the tenant can access the restored instance.
-	if _, merr := s.app.DB.GetInstanceMeta(p.TargetInstance); merr != nil {
-		ownerID := job.OwnerID
-		if ownerID == 0 {
-			ownerID = dest.UserID
-		}
-		meta := &models.InstanceMeta{
-			Name:    p.TargetInstance,
-			OwnerID: ownerID,
-		}
-		if inst, ierr := s.app.Incus.Instance(p.TargetInstance); ierr == nil && inst != nil {
-			meta.Kind = string(inst.Type)
-		}
-		_ = s.app.DB.SaveInstanceMeta(meta)
+	// Record console ownership and resource metadata when restoring into a new
+	// or previously deleted instance so it appears immediately in the console.
+	s.ensureRestoredMeta(p.TargetInstance, p.SourceInstance, ownerID)
+	s.app.Jobs.Progress(job.ID, 92, "Waiting for the network")
+	if _, err := s.WaitForAddress(ctx, p.TargetInstance); err != nil {
+		s.app.Log.Warn("restored instance has no address yet", "instance", p.TargetInstance, "err", err)
 	}
 	if s.notifier != nil {
 		s.notifier.InstanceChanged(ctx, p.TargetInstance)

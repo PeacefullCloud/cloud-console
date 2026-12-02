@@ -160,14 +160,11 @@ func (s *Service) InProgress(instanceName, name string) bool {
 		return false
 	}
 	for _, job := range jobs {
-		if job.Target != instanceName {
-			continue
-		}
 		var p backupPayload
 		if err := json.Unmarshal([]byte(job.Payload), &p); err != nil {
 			continue
 		}
-		if p.Name == name {
+		if p.Instance == instanceName && p.Name == name {
 			return true
 		}
 	}
@@ -225,11 +222,14 @@ func (s *Service) All(ctx context.Context, scope models.Scope) ([]Backup, error)
 			defer wg.Done()
 			defer func() { <-sem }()
 			names := map[string]bool{}
-			if raw, err := s.app.Incus.Backups(name); err == nil {
-				for _, b := range raw {
-					names[b.Name] = true
+			if s.app.Incus != nil {
+				if raw, err := s.app.Incus.Backups(name); err == nil {
+					for _, b := range raw {
+						names[b.Name] = true
+					}
 				}
 			}
+
 			mu.Lock()
 			perInstance[name] = names
 			mu.Unlock()
@@ -292,17 +292,44 @@ func (s *Service) EnqueueExport(username, instanceName, name string) (*models.Jo
 	return s.app.Jobs.Enqueue(s.ownerOf(instanceName), username, JobExport, instanceName, string(payload))
 }
 
-// EnqueueRestore schedules a restore that re-creates the instance from a backup.
+// EnqueueRestore schedules a restore that replaces the instance from a backup.
 func (s *Service) EnqueueRestore(username, instanceName, name string) (*models.Job, error) {
+	return s.EnqueueRestoreTo(username, instanceName, name, instanceName, false)
+}
+
+// EnqueueRestoreTo schedules a restore from instanceName's backup into
+// targetInstance (which may be a brand-new instance name). When failIfExists is
+// true, the worker refuses to overwrite an existing target instance.
+func (s *Service) EnqueueRestoreTo(username, instanceName, name, targetInstance string, failIfExists bool) (*models.Job, error) {
 	if _, err := s.app.DB.GetBackup(instanceName, name); err != nil {
 		return nil, ErrNotFound
 	}
+	targetInstance = strings.TrimSpace(targetInstance)
+	if targetInstance == "" {
+		targetInstance = instanceName
+	}
 
-	payload, err := json.Marshal(backupPayload{Instance: instanceName, Name: name})
+	payload, err := json.Marshal(backupPayload{
+		Instance:       instanceName,
+		TargetInstance: targetInstance,
+		Name:           name,
+		FailIfExists:   failIfExists,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return s.app.Jobs.Enqueue(s.ownerOf(instanceName), username, JobRestore, instanceName, string(payload))
+
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+
+	ownerID := s.ownerOf(targetInstance)
+	if ownerID == 0 {
+		ownerID = s.ownerOf(instanceName)
+	}
+	if err := s.checkRestoreQuota(context.Background(), ownerID, targetInstance); err != nil {
+		return nil, err
+	}
+	return s.app.Jobs.Enqueue(ownerID, username, JobRestore, targetInstance, string(payload))
 }
 
 // EnqueueDelete schedules removal of a backup archive on the background worker
@@ -365,9 +392,11 @@ func (s *Service) Delete(ctx context.Context, instanceName, name string) error {
 // --- job handlers ---------------------------------------------------------
 
 type backupPayload struct {
-	Instance string `json:"instance"`
-	Name     string `json:"name"`
-	Export   bool   `json:"export"`
+	Instance       string `json:"instance"`
+	TargetInstance string `json:"target_instance,omitempty"`
+	Name           string `json:"name"`
+	Export         bool   `json:"export"`
+	FailIfExists   bool   `json:"fail_if_exists,omitempty"`
 }
 
 func (s *Service) handleCreate(ctx context.Context, job *models.Job) error {
@@ -520,6 +549,17 @@ func (s *Service) handleRestore(ctx context.Context, job *models.Job) error {
 	if err != nil {
 		return err
 	}
+	target := strings.TrimSpace(payload.TargetInstance)
+	if target == "" {
+		target = payload.Instance
+	}
+
+	// Defense in depth: re-check quota before creating a non-existent target.
+	if _, ierr := s.app.Incus.Instance(target); ierr != nil {
+		if err := s.checkRestoreWorkerQuota(ctx, job.OwnerID); err != nil {
+			return err
+		}
+	}
 
 	path, err := s.archivePath(payload.Instance, payload.Name)
 	if err != nil {
@@ -548,27 +588,91 @@ func (s *Service) handleRestore(ctx context.Context, job *models.Job) error {
 	}
 	defer f.Close()
 
-	outcome, err := restoreInstance(ctx, s.app.Incus, payload.Instance, f, func(pct int, msg string) {
+	outcome, err := restoreInstanceOpts(ctx, s.app.Incus, target, f, payload.FailIfExists, func(pct int, msg string) {
 		s.app.Jobs.Progress(job.ID, pct, msg)
 	})
 	if err != nil {
 		return err
 	}
 	if outcome.StartErr != nil {
-		s.app.Log.Warn("restored instance did not start", "instance", payload.Instance, "err", outcome.StartErr)
+		s.app.Log.Warn("restored instance did not start", "instance", target, "err", outcome.StartErr)
 	}
 	if outcome.Leftover != "" {
 		s.app.Log.Warn("replaced instance could not be removed; delete it manually",
-			"instance", payload.Instance, "leftover", outcome.Leftover)
+			"instance", target, "leftover", outcome.Leftover)
 	}
 
+	s.ensureRestoredMeta(target, payload.Instance, job.OwnerID)
+
 	s.app.Jobs.Progress(job.ID, 90, "Waiting for the network")
-	if _, err := s.WaitForAddress(ctx, payload.Instance); err != nil {
-		s.app.Log.Warn("restored instance has no address yet", "instance", payload.Instance, "err", err)
+	if _, err := s.WaitForAddress(ctx, target); err != nil {
+		s.app.Log.Warn("restored instance has no address yet", "instance", target, "err", err)
 	}
 
 	if s.notifier != nil {
-		s.notifier.InstanceChanged(ctx, payload.Instance)
+		s.notifier.InstanceChanged(ctx, target)
+	}
+	return nil
+}
+
+// ensureRestoredMeta creates console ownership and resource metadata when a
+// restore brings up a brand-new or previously deleted instance.
+func (s *Service) ensureRestoredMeta(target, source string, ownerID int64) {
+	if s.app == nil || s.app.DB == nil {
+		return
+	}
+	if _, err := s.app.DB.GetInstanceMeta(target); err == nil {
+		return
+	}
+	meta := &models.InstanceMeta{
+		Name:    target,
+		OwnerID: ownerID,
+	}
+	if source != "" && source != target {
+		if srcMeta, err := s.app.DB.GetInstanceMeta(source); err == nil && srcMeta != nil {
+			meta.Image = srcMeta.Image
+			meta.ImageLabel = srcMeta.ImageLabel
+			if meta.OwnerID == 0 {
+				meta.OwnerID = srcMeta.OwnerID
+			}
+		}
+	}
+	if s.app.Incus != nil {
+		if inst, err := s.app.Incus.Instance(target); err == nil && inst != nil {
+			meta.Kind = incus.InstanceKind(*inst)
+			meta.StoragePool = incus.InstanceStoragePool(*inst)
+			if v := strings.TrimSpace(inst.ExpandedConfig["limits.cpu"]); v != "" {
+				var cpu int
+				if _, serr := fmt.Sscanf(v, "%d", &cpu); serr == nil && cpu > 0 {
+					meta.CPU = cpu
+				}
+			}
+			if v := inst.ExpandedConfig["limits.memory"]; v != "" {
+				meta.MemoryMB = int(incus.ParseBytes(v) >> 20)
+			}
+			if root := inst.ExpandedDevices["root"]; root != nil && root["size"] != "" {
+				meta.DiskGB = int(incus.ParseBytes(root["size"]) >> 30)
+			}
+		}
+	}
+	_ = s.app.DB.SaveInstanceMeta(meta)
+}
+
+func (s *Service) checkRestoreWorkerQuota(ctx context.Context, ownerID int64) error {
+	if s.app == nil || s.app.Incus == nil {
+		return nil
+	}
+	if limit := s.app.Cfg.MaxInstances; limit > 0 {
+		if existing, err := s.app.Incus.Instances(ctx); err == nil && len(existing) >= limit {
+			return fmt.Errorf("%w: this console is limited to %d instances", ErrQuota, limit)
+		}
+	}
+	if ownerID > 0 && s.app.DB != nil {
+		if user, err := s.app.DB.GetUser(ownerID); err == nil && user.MaxInstances > 0 {
+			if owned, err := s.app.DB.CountInstancesByOwner(ownerID); err == nil && owned >= user.MaxInstances {
+				return fmt.Errorf("%w: this account is limited to %d instances", ErrQuota, user.MaxInstances)
+			}
+		}
 	}
 	return nil
 }

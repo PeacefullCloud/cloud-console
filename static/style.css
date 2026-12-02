@@ -1909,6 +1909,7 @@ dialog.modal[open] {
   gap: 14px;
 }
 .modal-body .field { margin-bottom: 0; }
+.modal-body .restore-warn { margin-bottom: 0; font-size: 13px; line-height: 1.45; }
 .modal-foot {
   display: flex;
   align-items: center;

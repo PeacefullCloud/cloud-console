@@ -13,6 +13,16 @@ Built with **Go**, **HTMX**, the **Incus Go SDK**, **SQLite**, and **Caddy**—w
 * **Monitoring & Audit Trail** — Resource charts, `/healthz`, Prometheus `/metrics`, failure webhook alerts, and an exportable activity log.
 * **Multi-User Security** — Role-based access (`admin`, `operator`, `viewer`), tenant isolation, per-user quotas, SSH key vault, 2FA (TOTP), and OIDC SSO.
 
+## Screenshots
+
+![Create an instance — choose OS](https://raw.githubusercontent.com/PeacefullCloud/cloud-console/main/docs/img/Create-an-instance%20chosoe%20OS%C2%B7-Peaceful-Cloud-Console.webp)
+
+![Create an instance — choose size and type](https://raw.githubusercontent.com/PeacefullCloud/cloud-console/main/docs/img/Create-an-instance%20choose%20size%20and%20type-%C2%B7-Peaceful-Cloud-Console.webp)
+
+![Instance snapshots](https://raw.githubusercontent.com/PeacefullCloud/cloud-console/main/docs/img/Instance%20Snapshots-%C2%B7-Peaceful-Cloud-Console.webp)
+
+![Terminal with file manager](https://raw.githubusercontent.com/PeacefullCloud/cloud-console/main/docs/img/Terminal%20with%20File%20Manager-%C2%B7-Peaceful-Cloud-Console.webp)
+
 ## Architecture
 
 ```text

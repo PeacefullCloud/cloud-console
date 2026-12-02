@@ -834,36 +834,123 @@
     }
   }
 
-  // Generic modal dialog open/close + streamlined Add Backup Destination wizard.
-  function setupBackupDestinationForm() {
-    var modal = document.getElementById("add-destination-modal");
-    if (modal) {
-      document.addEventListener("click", function (event) {
-        var openBtn = event.target.closest("[data-open-modal]");
-        if (openBtn) {
-          var target = document.getElementById(openBtn.getAttribute("data-open-modal"));
-          if (target && typeof target.showModal === "function") {
-            event.preventDefault();
-            target.showModal();
-            var nameInput = target.querySelector("#destination-name");
-            if (nameInput) { nameInput.focus(); }
-          }
-          return;
+  // Generic modal dialog open/close + restore-as-new-instance modal.
+  function setupModals() {
+    document.addEventListener("click", function (event) {
+      var openBtn = event.target.closest("[data-open-modal]");
+      if (openBtn) {
+        var target = document.getElementById(openBtn.getAttribute("data-open-modal"));
+        if (target && typeof target.showModal === "function") {
+          event.preventDefault();
+          target.showModal();
+          var nameInput = target.querySelector("#destination-name");
+          if (nameInput) { nameInput.focus(); }
         }
-        var closeBtn = event.target.closest("[data-close-modal]");
-        if (closeBtn) {
-          var dlg = closeBtn.closest("dialog");
-          if (dlg && typeof dlg.close === "function") {
-            dlg.close();
-          }
+        return;
+      }
+      var closeBtn = event.target.closest("[data-close-modal]");
+      if (closeBtn) {
+        var dlg = closeBtn.closest("dialog");
+        if (dlg && typeof dlg.close === "function") {
+          dlg.close();
         }
-      });
-      modal.addEventListener("click", function (event) {
-        if (event.target === modal) {
-          modal.close();
-        }
-      });
+        return;
+      }
+      if (event.target && event.target.tagName === "DIALOG" && event.target.classList.contains("modal")) {
+        event.target.close();
+      }
+    });
+
+    var restoreModal = document.getElementById("restore-backup-modal");
+    var restoreForm = document.getElementById("restore-backup-form");
+    if (!restoreModal || !restoreForm) {
+      return;
     }
+    var subEl = document.getElementById("restore-modal-sub");
+    var nextEl = document.getElementById("restore-modal-next");
+    var nameWrap = document.getElementById("restore-new-name-wrap");
+    var targetInput = document.getElementById("restore-target-instance");
+    var warnEl = document.getElementById("restore-overwrite-warn");
+    var warnSourceEl = document.getElementById("restore-warn-source");
+    var overwriteSubEl = document.getElementById("restore-overwrite-sub");
+    var submitBtn = document.getElementById("restore-submit-btn");
+    var currentSource = "";
+
+    function suggestRestoredName(source) {
+      var suffix = "-restored";
+      var clean = String(source || "instance").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+      if (!clean) { clean = "instance"; }
+      var maxBase = 63 - suffix.length;
+      if (clean.length > maxBase) {
+        clean = clean.slice(0, maxBase).replace(/-+$/g, "");
+      }
+      return clean + suffix;
+    }
+
+    function selectedRestoreMode() {
+      var checked = restoreForm.querySelector('input[name="restore_mode"]:checked');
+      return checked ? checked.value : "new";
+    }
+
+    function syncRestoreModal() {
+      var isNew = selectedRestoreMode() === "new";
+      if (nameWrap) { nameWrap.hidden = !isNew; }
+      if (targetInput) {
+        targetInput.disabled = !isNew;
+        targetInput.required = isNew;
+      }
+      if (warnEl) { warnEl.hidden = isNew; }
+      if (submitBtn) {
+        submitBtn.textContent = isNew ? "Restore as new instance" : ("Overwrite " + (currentSource || "instance"));
+        submitBtn.classList.toggle("btn-primary", isNew);
+        submitBtn.classList.toggle("btn-danger", !isNew);
+      }
+    }
+
+    restoreForm.addEventListener("change", function (event) {
+      if (event.target && event.target.name === "restore_mode") {
+        syncRestoreModal();
+        if (selectedRestoreMode() === "new" && targetInput) {
+          targetInput.focus();
+          targetInput.select();
+        }
+      }
+    });
+
+    document.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-open-restore-modal]");
+      if (!btn) { return; }
+      event.preventDefault();
+      var action = btn.getAttribute("data-restore-action") || "";
+      var source = btn.getAttribute("data-restore-source") || "";
+      var label = btn.getAttribute("data-restore-label") || "backup";
+      var next = btn.getAttribute("data-restore-next") || "";
+      currentSource = source;
+
+      restoreForm.setAttribute("action", action);
+      if (nextEl) { nextEl.value = next; }
+      if (subEl) { subEl.textContent = "Source: " + source + " · " + label; }
+      if (warnSourceEl) { warnSourceEl.textContent = source || "This instance"; }
+      if (overwriteSubEl) { overwriteSubEl.textContent = "Replace " + (source || "the original instance") + " in place"; }
+      if (targetInput) { targetInput.value = suggestRestoredName(source); }
+
+      var newRadio = restoreForm.querySelector('input[name="restore_mode"][value="new"]');
+      if (newRadio) { newRadio.checked = true; }
+      syncRestoreModal();
+
+      if (typeof restoreModal.showModal === "function") {
+        restoreModal.showModal();
+        if (targetInput) {
+          targetInput.focus();
+          targetInput.select();
+        }
+      }
+    });
+  }
+
+  // Streamlined Add Backup Destination wizard.
+  function setupBackupDestinationForm() {
+    setupModals();
 
     var form = document.getElementById("destination-form");
     if (!form) {

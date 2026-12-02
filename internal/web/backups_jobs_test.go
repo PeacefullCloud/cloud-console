@@ -342,3 +342,163 @@ func TestBackupDeletesEnqueueAsyncJobs(t *testing.T) {
 		t.Errorf("jobTitle(restic.delete) = %q", got)
 	}
 }
+
+func TestRestoreAsNewInstanceEnqueuesAsyncJobs(t *testing.T) {
+	s := newTestServer(t)
+	s.App.Cfg.DataDir = t.TempDir()
+	s.App.Jobs = jobs.New(s.App.DB, s.App.Log, 1)
+	s.Backups = backups.New(s.App)
+	s.Backups.RegisterJobHandlers()
+
+	alice, err := s.App.DB.CreateUser("alice", "hash", auth.RoleOperator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.App.DB.SaveInstanceMeta(&models.InstanceMeta{Name: "web-1", OwnerID: alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.App.DB.SaveInstanceMeta(&models.InstanceMeta{Name: "existing-vm", OwnerID: alice.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.App.DB.SaveBackup(&models.Backup{
+		InstanceName: "web-1",
+		Name:         "snap-1",
+		Target:       "local",
+		Status:       "complete",
+		SizeBytes:    2048,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	destID, err := s.App.DB.CreateBackupDestination(&models.BackupDestination{
+		UserID:       alice.ID,
+		Name:         "HetznerBox",
+		Kind:         "sftp",
+		RepoURL:      "sftp://u@box:23/bak",
+		RepoPassword: "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapID, err := s.App.DB.SaveResticSnapshot(&models.ResticSnapshot{
+		DestinationID:  destID,
+		InstanceName:   "web-1",
+		SnapshotID:     "cafe1234abcd",
+		BackupName:     "nightly",
+		SizeBytes:      4096,
+		DataAddedBytes: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Restic restore as new instance enqueues async restic.restore job targeting the new name.
+	postForm := func(handler http.HandlerFunc, path, body string, pathVals map[string]string) *httptest.ResponseRecorder {
+		req := tenantRequest(http.MethodPost, path, alice)
+		req.Body = io.NopCloser(strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for k, v := range pathVals {
+			req.SetPathValue(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	rec := postForm(s.handleResticSnapshotRestore, "/instances/web-1/restic/1/restore",
+		"restore_mode=new&target_instance=web-1-clone&next=%2Fbackups%3Ftab%3Djobs",
+		map[string]string{"name": "web-1", "id": strconv.FormatInt(snapID, 10)})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("restic new restore status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/backups?tab=jobs" {
+		t.Errorf("restic new restore redirect = %q, want /backups?tab=jobs", loc)
+	}
+
+	// 2. Local backup restore as new instance enqueues async backup.restore job targeting the new name.
+	recLocal := postForm(s.handleBackupRestore, "/instances/web-1/backups/snap-1/restore",
+		"restore_mode=new&target_instance=web-1-local-clone&next=%2Fbackups%3Ftab%3Djobs",
+		map[string]string{"name": "web-1", "backup": "snap-1"})
+	if recLocal.Code != http.StatusSeeOther {
+		t.Fatalf("local new restore status = %d, want 303", recLocal.Code)
+	}
+	if loc := recLocal.Header().Get("Location"); loc != "/backups?tab=jobs" {
+		t.Errorf("local new restore redirect = %q, want /backups?tab=jobs", loc)
+	}
+
+	// Verify both queued jobs carry the new target name and fail_if_exists=true.
+	activeJobs, err := s.App.DB.ListActiveJobsWithPayloadByKinds(backups.JobResticRestore, backups.JobRestore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activeJobs) != 2 {
+		t.Fatalf("expected 2 queued restore jobs, got %d: %+v", len(activeJobs), activeJobs)
+	}
+	seenTargets := map[string]bool{}
+	for _, j := range activeJobs {
+		seenTargets[j.Target] = true
+		if !strings.Contains(j.Payload, `"fail_if_exists":true`) {
+			t.Errorf("job %s (%s) missing fail_if_exists=true: %s", j.ID, j.Kind, j.Payload)
+		}
+	}
+	if !seenTargets["web-1-clone"] || !seenTargets["web-1-local-clone"] {
+		t.Fatalf("unexpected restore job targets: %+v", seenTargets)
+	}
+
+	// 3. Reject existing instance name and invalid instance name when restore_mode=new.
+	recDup := postForm(s.handleResticSnapshotRestore, "/instances/web-1/restic/1/restore",
+		"restore_mode=new&target_instance=existing-vm",
+		map[string]string{"name": "web-1", "id": strconv.FormatInt(snapID, 10)})
+	if recDup.Code != http.StatusSeeOther {
+		t.Fatalf("dup restore status = %d", recDup.Code)
+	}
+	recBad := postForm(s.handleResticSnapshotRestore, "/instances/web-1/restic/1/restore",
+		"restore_mode=new&target_instance=BAD_NAME!",
+		map[string]string{"name": "web-1", "id": strconv.FormatInt(snapID, 10)})
+	if recBad.Code != http.StatusSeeOther {
+		t.Fatalf("bad name status = %d", recBad.Code)
+	}
+	afterReject, _ := s.App.DB.ListActiveJobsWithPayloadByKinds(backups.JobResticRestore, backups.JobRestore)
+	if len(afterReject) != 2 {
+		t.Fatalf("rejected restores should not enqueue jobs, got %d", len(afterReject))
+	}
+
+	// 4. Overwrite mode targets the original instance with fail_if_exists omitted/false.
+	recOver := postForm(s.handleResticSnapshotRestore, "/instances/web-1/restic/1/restore",
+		"restore_mode=overwrite",
+		map[string]string{"name": "web-1", "id": strconv.FormatInt(snapID, 10)})
+	if recOver.Code != http.StatusSeeOther {
+		t.Fatalf("overwrite restore status = %d", recOver.Code)
+	}
+	afterOver, _ := s.App.DB.ListActiveJobsWithPayloadByKinds(backups.JobResticRestore)
+	foundOverwrite := false
+	for _, j := range afterOver {
+		if j.Target == "web-1" && !strings.Contains(j.Payload, `"fail_if_exists":true`) {
+			foundOverwrite = true
+		}
+	}
+	if !foundOverwrite {
+		t.Fatalf("expected overwrite restic.restore job targeting web-1, got %+v", afterOver)
+	}
+
+	// 5. /backups template renders the restore modal and modal triggers.
+	renderer := newTestRenderer(t)
+	pageRec := httptest.NewRecorder()
+	if err := renderer.Render(pageRec, http.StatusOK, "backups", backupsData{
+		baseData: baseData{Title: "Backups", Nav: "backups", CSRF: "tok", User: alice},
+		Tab:      "backups",
+		ResticSnapshots: []models.ResticSnapshot{
+			{ID: snapID, InstanceName: "web-1", SnapshotID: "cafe1234abcd", DestinationName: "HetznerBox", DestinationKind: "sftp"},
+		},
+		Backups: []backups.Backup{
+			{InstanceName: "web-1", Name: "snap-1", Status: "complete", LocalExists: true},
+		},
+	}); err != nil {
+		t.Fatalf("render backups page: %v", err)
+	}
+	body := pageRec.Body.String()
+	for _, want := range []string{`id="restore-backup-modal"`, `data-open-restore-modal`, `Restore as new instance`, `Overwrite existing`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/backups HTML missing %q", want)
+		}
+	}
+}

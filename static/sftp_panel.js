@@ -19,6 +19,7 @@
   var CHUNK = 512 * 1024;
   var UPLOAD_INFLIGHT = 4;
   var ws = null;
+  var ready = false;
   var cwd = "";
   var root = "";
   var entries = [];
@@ -113,7 +114,7 @@
     ws = new WebSocket(scheme + window.location.host + wsPath);
     ws.binaryType = "arraybuffer";
 
-    ws.onopen = function () { setState("connected", "ok"); };
+    ws.onopen = function () { setState("starting…"); };
 
     ws.onmessage = function (event) {
       if (typeof event.data === "string") {
@@ -176,10 +177,13 @@
           }
           return;
         }
+        if (msg.op === "status") { setStatus(msg.message || ""); return; }
         if (msg.op === "error") { setStatus(msg.error || "file panel error", true); return; }
         if (msg.op === "ready") {
+          ready = true;
           root = msg.cwd || "";
           setState("connected", "ok");
+          updateActions();
           load("~");
           return;
         }
@@ -205,10 +209,15 @@
     };
 
     ws.onclose = function () {
+      ready = false;
       setState("disconnected", "err");
       ws = null;
+      updateActions();
       Object.keys(downloads).forEach(function (id) {
         downloads[id].reject(new Error("file panel disconnected"));
+      });
+      Object.keys(writeWaits).forEach(function (k) {
+        writeWaits[k].reject(new Error("file panel disconnected"));
       });
       pending = {}; writeWaits = {}; downloads = {};
     };
@@ -217,12 +226,16 @@
 
   function updateActions() {
     var n = selected.size;
+    ["sftp-new", "sftp-upload", "sftp-refresh", "sftp-up"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) { el.disabled = !ready; }
+    });
     ["sftp-copy", "sftp-delete", "sftp-download", "sftp-copypath", "sftp-terminal"].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el) { el.disabled = n === 0; }
+      if (el) { el.disabled = !ready || n === 0; }
     });
     var paste = document.getElementById("sftp-paste");
-    if (paste) { paste.disabled = clip.paths.length === 0; }
+    if (paste) { paste.disabled = !ready || clip.paths.length === 0; }
   }
 
   function render() {
@@ -335,6 +348,7 @@
   }
 
   async function uploadOne(file) {
+    if (!ready || !cwd) { throw new Error("file panel is not ready yet"); }
     var id = xfer++;
     await request({ op: "upload_begin", id: id, path: joinPath(cwd, file.name), size: file.size });
     var offset = 0;
@@ -520,6 +534,8 @@
     window.dispatchEvent(new CustomEvent("sftp:insert", { detail: { text: shellQuote(items[0].path) } }));
     setStatus("Path inserted into the terminal");
   });
+
+  updateActions();
 
   // The panel only opens once the terminal shell is actually connected.
   window.addEventListener("console:connected", function () {

@@ -280,3 +280,24 @@ func TestRestoreWithoutPriorInstanceKeepsUnbootableRestore(t *testing.T) {
 	}
 	f.requireOnly(t, "web", "Stopped", "backup")
 }
+
+func TestRestoreInstanceOptsFailIfExistsProtectsExisting(t *testing.T) {
+	f := newFakeHost()
+	f.instances["web"], f.data["web"] = "Running", "live"
+
+	if _, err := restoreInstanceOpts(context.Background(), f, "web", strings.NewReader("backup"), true, func(int, string) {}); err == nil {
+		t.Fatal("expected failIfExists to reject overwriting an existing instance")
+	}
+	f.requireOnly(t, "web", "Running", "live")
+
+	// A brand-new target name must succeed with failIfExists=true.
+	if _, err := restoreInstanceOpts(context.Background(), f, "web-clone", strings.NewReader("backup"), true, func(int, string) {}); err != nil {
+		t.Fatalf("restore into new instance failed: %v", err)
+	}
+	if f.instances["web-clone"] != "Running" || f.data["web-clone"] != "backup" {
+		t.Fatalf("web-clone state=%q data=%q, want Running/backup", f.instances["web-clone"], f.data["web-clone"])
+	}
+	if f.instances["web"] != "Running" || f.data["web"] != "live" {
+		t.Fatalf("original web should be untouched, got state=%q data=%q", f.instances["web"], f.data["web"])
+	}
+}

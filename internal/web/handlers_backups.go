@@ -64,33 +64,84 @@ func (s *Server) handleBackupDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }
 
+// resolveRestoreTarget validates the restore mode ("new" vs "overwrite") and
+// returns the destination instance name plus whether a brand-new instance is
+// being created. Empty restore_mode defaults to overwriting sourceName.
+func (s *Server) resolveRestoreTarget(r *http.Request, sourceName string) (string, bool, error) {
+	mode := strings.TrimSpace(r.FormValue("restore_mode"))
+	if mode == "" || mode == "overwrite" {
+		return sourceName, false, nil
+	}
+	if mode != "new" {
+		return "", false, errors.New("invalid restore mode")
+	}
+	target := strings.ToLower(strings.TrimSpace(r.FormValue("target_instance")))
+	if err := instances.ValidateName(target); err != nil {
+		return "", false, fmt.Errorf("new instance name: %w", err)
+	}
+	if target == sourceName {
+		return "", false, fmt.Errorf("choose a different name than %s, or select overwrite existing instance", sourceName)
+	}
+	if s.App.Incus != nil {
+		if _, err := s.App.Incus.Instance(target); err == nil {
+			return "", false, fmt.Errorf("an instance named %q already exists — choose a different name", target)
+		}
+	}
+	if s.App.DB != nil {
+		if _, err := s.App.DB.GetInstanceMeta(target); err == nil {
+			return "", false, fmt.Errorf("an instance named %q already exists — choose a different name", target)
+		}
+	}
+	return target, true, nil
+}
+
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	backup := r.PathValue("backup")
 	username := usernameOf(userFrom(r))
+	fallback := s.InstanceURL(name) + "?tab=backups"
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		fallback = next
+	}
 
 	if werr := checkWriteAccess(r); werr != nil {
 		s.App.Activity.Record(username, "Restore backup", name, backup, werr)
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", werr, "")
+		s.finish(w, r, fallback, werr, "")
 		return
 	}
 	if s.Backups.InProgress(name, backup) {
 		busy := errors.New("backup " + backup + " is still in progress — wait for it to finish")
 		s.App.Activity.Record(username, "Restore backup", name, backup, busy)
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", busy, "")
+		s.finish(w, r, fallback, busy, "")
 		return
 	}
 
-	job, err := s.Backups.EnqueueRestore(username, name, backup)
-	s.App.Activity.Record(username, "Restore backup", name, backup, err)
+	target, isNew, err := s.resolveRestoreTarget(r, name)
+	if err != nil {
+		s.App.Activity.Record(username, "Restore backup", name, backup, err)
+		s.finish(w, r, fallback, err, "")
+		return
+	}
+
+	job, err := s.Backups.EnqueueRestoreTo(username, name, backup, target, isNew)
+	s.App.Activity.Record(username, "Restore backup", target, backup, err)
 
 	if err != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "")
+		s.finish(w, r, fallback, err, "")
 		return
 	}
 
-	s.setFlash(w, "ok", "Restoring "+name+" from "+backup+" (job "+job.ID+").")
-	http.Redirect(w, r, s.InstanceURL(name), http.StatusSeeOther)
+	if isNew {
+		s.setFlash(w, "ok", "Restoring backup "+backup+" as new instance "+target+" (job "+job.ID+").")
+		http.Redirect(w, r, "/backups?tab=jobs", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "ok", "Restoring "+target+" from "+backup+" (job "+job.ID+").")
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, s.InstanceURL(name)+"?tab=backups", http.StatusSeeOther)
 }
 
 func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
@@ -491,32 +542,51 @@ func (s *Server) handleResticBackupCreate(w http.ResponseWriter, r *http.Request
 func (s *Server) handleResticSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	username := usernameOf(userFrom(r))
+	fallback := s.InstanceURL(name) + "?tab=backups"
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		fallback = next
+	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", werr, "")
+		s.finish(w, r, fallback, werr, "")
 		return
 	}
 	snapRowID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || snapRowID <= 0 {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", errors.New("invalid snapshot"), "")
+		s.finish(w, r, fallback, errors.New("invalid snapshot"), "")
 		return
 	}
 	snap, err := s.App.DB.GetResticSnapshot(snapRowID)
 	if err != nil || snap.InstanceName != name {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", errors.New("snapshot not found"), "")
+		s.finish(w, r, fallback, errors.New("snapshot not found"), "")
 		return
 	}
 	if _, err := s.destinationAllowed(r, snap.DestinationID); err != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "")
+		s.finish(w, r, fallback, err, "")
 		return
 	}
-	job, err := s.Backups.EnqueueResticRestore(username, snap.ID, name)
-	s.App.Activity.Record(username, "Restic restore", name, snap.SnapshotID, err)
+	target, isNew, err := s.resolveRestoreTarget(r, name)
 	if err != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "")
+		s.App.Activity.Record(username, "Restic restore", name, snap.SnapshotID, err)
+		s.finish(w, r, fallback, err, "")
 		return
 	}
-	s.setFlash(w, "ok", "Restoring "+name+" from Restic snapshot "+snap.SnapshotID+" (job "+job.ID+").")
-	http.Redirect(w, r, s.InstanceURL(name), http.StatusSeeOther)
+	job, err := s.Backups.EnqueueResticRestoreOpts(username, snap.ID, target, isNew)
+	s.App.Activity.Record(username, "Restic restore", target, snap.SnapshotID, err)
+	if err != nil {
+		s.finish(w, r, fallback, err, "")
+		return
+	}
+	if isNew {
+		s.setFlash(w, "ok", "Restoring snapshot "+snap.SnapshotID+" as new instance "+target+" (job "+job.ID+").")
+		http.Redirect(w, r, "/backups?tab=jobs", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "ok", "Restoring "+target+" from snapshot "+snap.SnapshotID+" (job "+job.ID+").")
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, s.InstanceURL(name)+"?tab=backups", http.StatusSeeOther)
 }
 
 func (s *Server) handleResticSnapshotDelete(w http.ResponseWriter, r *http.Request) {

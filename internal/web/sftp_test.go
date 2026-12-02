@@ -143,3 +143,21 @@ func TestSFTPMultiInstanceIsolationPerToken(t *testing.T) {
 	}
 }
 
+func TestSFTPStderrBuf(t *testing.T) {
+	b := &sftpStderrBuf{max: 64}
+	_, _ = b.Write([]byte("warning: first line\nsftp-server is not installed\n"))
+	if got := b.LastLine(); got != "sftp-server is not installed" {
+		t.Fatalf("LastLine() = %q, want %q", got, "sftp-server is not installed")
+	}
+
+	// Writes beyond max are dropped cleanly without failing Write.
+	big := strings.Repeat("x", 200)
+	n, err := b.Write([]byte(big))
+	if err != nil || n != len(big) {
+		t.Fatalf("Write overflow = (%d, %v), want (%d, nil)", n, err, len(big))
+	}
+	if len(b.buf) != 64 {
+		t.Fatalf("buf len = %d, want capped at 64", len(b.buf))
+	}
+}
+

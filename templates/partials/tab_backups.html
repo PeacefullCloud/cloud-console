@@ -135,11 +135,12 @@
             {{if canWrite $.User}}
             <div class="row-tight">
               {{if or .LocalExists .InS3}}
-              <form method="post" action="/instances/{{$inst.Name}}/backups/{{.Name}}/restore"
-                    data-confirm="Restore {{$inst.Name}} from {{.Name}}? The current instance is deleted and re-created from the archive.">
-                <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                <button class="btn btn-sm" type="submit">Restore</button>
-              </form>
+              <button class="btn btn-sm" type="button"
+                      data-open-restore-modal
+                      data-restore-action="/instances/{{$inst.Name}}/backups/{{.Name}}/restore"
+                      data-restore-source="{{$inst.Name}}"
+                      data-restore-label="local backup {{.Name}}"
+                      data-restore-next="/instances/{{$inst.Name}}?tab=backups">Restore</button>
               {{end}}
               {{if and $.S3Enabled (not .InS3)}}
               <form method="post" action="/instances/{{$inst.Name}}/backups/{{.Name}}/export">
@@ -222,11 +223,12 @@
           <td>
             {{if canWrite $.User}}
             <div class="row-tight">
-              <form method="post" action="/instances/{{$inst.Name}}/restic/{{.ID}}/restore"
-                    data-confirm="Restore {{$inst.Name}} from Restic snapshot {{.SnapshotID}}?">
-                <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                <button class="btn btn-sm" type="submit">Restore</button>
-              </form>
+              <button class="btn btn-sm" type="button"
+                      data-open-restore-modal
+                      data-restore-action="/instances/{{$inst.Name}}/restic/{{.ID}}/restore"
+                      data-restore-source="{{$inst.Name}}"
+                      data-restore-label="off-site snapshot {{.SnapshotID}}{{if .BackupName}} ({{.BackupName}}){{end}}"
+                      data-restore-next="/instances/{{$inst.Name}}?tab=backups">Restore</button>
               <form method="post" action="/instances/{{$inst.Name}}/restic/{{.ID}}/delete"
                     data-confirm="Delete Restic snapshot {{.SnapshotID}}?">
                 <input type="hidden" name="csrf_token" value="{{$.CSRF}}">

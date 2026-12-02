@@ -77,8 +77,9 @@ type Server struct {
 
 	// SFTP file-panel sessions, keyed by tokenHash + "\x00" + instanceName.
 	// Closing one on logout mirrors closing the terminal itself.
-	sftpMu       sync.Mutex
-	sftpSessions map[string]*sftpSession
+	sftpMu           sync.Mutex
+	sftpSessions     map[string]*sftpSession
+	sftpInstallLocks map[string]*sync.Mutex
 
 	// Per-IP sliding window rate limiter for unauthenticated /auth/sso/start.
 	ssoStartMu   sync.Mutex

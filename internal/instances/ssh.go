@@ -186,11 +186,11 @@ func (s *Service) ensureSSHServer(ctx context.Context, name string, image incus.
 		// is needed; skip it when the cache is younger than a day, and
 		// skip recommended extras (xauth and friends) sshd never needs.
 		install = `test -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*_InRelease' -mmin -1440 2>/dev/null)" || apt-get update` +
-			` && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server sudo`
+			` && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server openssh-sftp-server sudo`
 	case "dnf":
 		install = "dnf install -y --setopt=install_weak_deps=False openssh-server sudo"
 	case "apk":
-		install = "apk add --no-cache openssh-server openssh-server-common openrc sudo"
+		install = "apk add --no-cache openssh-server openssh-server-common openssh-sftp-server openrc sudo"
 	default:
 		return fmt.Errorf("no SSH install recipe for image %q", image.ID)
 	}

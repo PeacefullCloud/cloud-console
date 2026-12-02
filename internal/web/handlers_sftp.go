@@ -24,6 +24,7 @@ import (
 
 	"github.com/peaceful/cloud-console/internal/auth"
 	"github.com/peaceful/cloud-console/internal/database"
+	"github.com/peaceful/cloud-console/internal/models"
 )
 
 // The file panel speaks SFTP to the instance without opening an SSH port or
@@ -33,12 +34,13 @@ import (
 // sftp.Client and is bound to the console session token that created it.
 
 const (
-	sftpOpenTimeout  = 20 * time.Second
-	sftpIdleTimeout  = 15 * time.Minute
-	sftpSessionTick  = 20 * time.Second
-	sftpMaxChunk     = 512 * 1024
-	sftpReadLimit    = 4 << 20
-	sftpWriteTimeout = 30 * time.Second
+	sftpOpenTimeout    = 20 * time.Second
+	sftpInstallTimeout = 90 * time.Second
+	sftpIdleTimeout    = 15 * time.Minute
+	sftpSessionTick    = 20 * time.Second
+	sftpMaxChunk       = 512 * 1024
+	sftpReadLimit      = 4 << 20
+	sftpWriteTimeout   = 30 * time.Second
 
 	// Bounds on client-supplied data so a hostile browser cannot grow the
 	// per-session transfer maps or walk an unbounded list of paths.
@@ -70,6 +72,71 @@ if id -u "$u" >/dev/null 2>&1; then
 fi
 echo "login user $u does not exist" >&2
 exit 4`
+
+// sftpInstallShell installs only the OpenSSH SFTP server subsystem on a guest
+// that lacks it (e.g. minimal Debian/Ubuntu/Alpine images created without
+// sshd). It is idempotent and exits 0 immediately if sftp-server already exists.
+const sftpInstallShell = `set -e
+for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server \
+         /usr/lib/ssh/sftp-server /usr/lib64/openssh/sftp-server \
+         /usr/sbin/sftp-server /usr/lib/sftp-server; do
+  [ -x "$p" ] && exit 0
+done
+if command -v apt-get >/dev/null 2>&1; then
+  test -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*_InRelease' -mmin -1440 2>/dev/null)" || apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-sftp-server
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache openssh-sftp-server
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q openssh-server
+elif command -v yum >/dev/null 2>&1; then
+  yum install -y -q openssh-server
+elif command -v zypper >/dev/null 2>&1; then
+  zypper --non-interactive install --no-recommends openssh-server
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -Sy --noconfirm --needed openssh
+else
+  echo "no supported package manager found to install sftp-server" >&2
+  exit 1
+fi`
+
+// sftpStderrBuf captures bounded stderr output from the guest shell so startup
+// failures (such as a missing sftp-server binary) surface immediately instead
+// of being silently discarded.
+type sftpStderrBuf struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *sftpStderrBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		b.max = 2048
+	}
+	if rem := b.max - len(b.buf); rem > 0 {
+		if len(p) > rem {
+			b.buf = append(b.buf, p[:rem]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *sftpStderrBuf) LastLine() string {
+	b.mu.Lock()
+	raw := string(b.buf)
+	b.mu.Unlock()
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
+}
 
 type sftpWriteJob struct {
 	offset int64
@@ -334,10 +401,46 @@ func sftpSessionKey(tokenHash, instance string) string {
 	return tokenHash + "\x00" + instance
 }
 
+// errSFTPServerMissing indicates the guest has no sftp-server binary installed.
+var errSFTPServerMissing = errors.New("sftp-server is not installed")
+
+// sftpInstallLock returns a per-instance mutex so concurrent browser tabs do
+// not run package installs in the same guest simultaneously.
+func (s *Server) sftpInstallLock(instance string) *sync.Mutex {
+	s.sftpMu.Lock()
+	defer s.sftpMu.Unlock()
+	if s.sftpInstallLocks == nil {
+		s.sftpInstallLocks = map[string]*sync.Mutex{}
+	}
+	mu := s.sftpInstallLocks[instance]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.sftpInstallLocks[instance] = mu
+	}
+	return mu
+}
+
+// ensureGuestSFTPServer installs openssh-sftp-server inside the guest once so
+// minimal instances (created without sshd) still support the console file panel.
+func (s *Server) ensureGuestSFTPServer(ctx context.Context, name string) error {
+	mu := s.sftpInstallLock(name)
+	mu.Lock()
+	defer mu.Unlock()
+
+	installCtx, cancel := context.WithTimeout(ctx, sftpInstallTimeout)
+	defer cancel()
+	_, err := s.App.Incus.Exec(installCtx, name, "", "sh", "-c", sftpInstallShell)
+	return err
+}
+
 // openSFTP starts sftp-server in the instance and registers the client against
 // the caller's session token and instance name. An existing connection for the
 // same (token, instance) pair is reused.
 func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*sftpSession, error) {
+	return s.openSFTPWithStatus(ctx, r, name, nil)
+}
+
+func (s *Server) openSFTPWithStatus(ctx context.Context, r *http.Request, name string, onStatus func(string)) (*sftpSession, error) {
 	token := tokenFrom(r)
 	if token == "" {
 		return nil, errors.New("no console session")
@@ -357,8 +460,53 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 	}
 	s.sftpMu.Unlock()
 
+	sess, op, cleanupPipes, err := s.startSFTPSession(ctx, user, token, hash, name)
+	if errors.Is(err, errSFTPServerMissing) {
+		if onStatus != nil {
+			onStatus("Installing file transfer helper…")
+		}
+		if ierr := s.ensureGuestSFTPServer(ctx, name); ierr != nil {
+			return nil, fmt.Errorf("sftp-server is not installed on this instance (automatic install failed: %v)", ierr)
+		}
+		if onStatus != nil {
+			onStatus("Starting file manager…")
+		}
+		sess, op, cleanupPipes, err = s.startSFTPSession(ctx, user, token, hash, name)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	s.sftpMu.Lock()
+	if existing, ok := s.sftpSessions[key]; ok {
+		s.sftpMu.Unlock()
+		sess.shutdown()
+		go func() { _ = op.Wait() }()
+		existing.touch()
+		return existing, nil
+	}
+	s.sftpSessions[key] = sess
+	s.sftpMu.Unlock()
+
+	// If the guest process ends on its own, drop the session so a reconnect
+	// starts fresh instead of reusing a dead client.
+	go func() {
+		_ = op.Wait()
+		s.sftpMu.Lock()
+		if current, ok := s.sftpSessions[key]; ok && current == sess {
+			delete(s.sftpSessions, key)
+		}
+		s.sftpMu.Unlock()
+		sess.shutdown()
+		cleanupPipes()
+	}()
+	return sess, nil
+}
+
+func (s *Server) startSFTPSession(ctx context.Context, user *models.User, token, hash, name string) (*sftpSession, incusclient.Operation, func(), error) {
 	toGuestR, toGuestW := io.Pipe()
 	fromGuestR, fromGuestW := io.Pipe()
+	stderrBuf := &sftpStderrBuf{max: 2048}
 	dataDone := make(chan bool)
 	execCtx, cancelExec := context.WithCancel(s.consoleCtx)
 	cleanupPipes := func() {
@@ -371,7 +519,7 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 	execArgs := &incusclient.InstanceExecArgs{
 		Stdin:    toGuestR,
 		Stdout:   fromGuestW,
-		Stderr:   io.Discard, // never let server logs corrupt the SFTP stream
+		Stderr:   stderrBuf, // never let server logs corrupt the SFTP stream, but keep startup errors
 		DataDone: dataDone,
 		Control: func(cc *websocket.Conn) {
 			go func() {
@@ -391,9 +539,16 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 	if err != nil {
 		cancelExec()
 		cleanupPipes()
-		return nil, fmt.Errorf("start sftp-server: %w", err)
+		return nil, nil, nil, fmt.Errorf("start sftp-server: %w", err)
 	}
-	go func() { <-dataDone }()
+	// Close the guest-side pipe ends as soon as the Incus exec stream finishes
+	// so sftp.NewClientPipe unblocks immediately with EOF instead of hanging
+	// until sftpOpenTimeout when sftpServerShell exits early.
+	go func() {
+		<-dataDone
+		_ = fromGuestW.Close()
+		_ = toGuestR.Close()
+	}()
 
 	type handshake struct {
 		client *sftp.Client
@@ -429,23 +584,40 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 		cancelExec()
 		cleanupPipes()
 		go func() { _ = op.Wait() }()
-		return nil, errors.New("sftp-server did not respond in time")
+		if detail := stderrBuf.LastLine(); detail != "" {
+			if strings.Contains(detail, "sftp-server is not installed") {
+				return nil, nil, nil, errSFTPServerMissing
+			}
+			return nil, nil, nil, errors.New(detail)
+		}
+		return nil, nil, nil, errors.New("sftp-server did not respond in time")
 	case <-ctx.Done():
 		cancelExec()
 		cleanupPipes()
 		go func() { _ = op.Wait() }()
-		return nil, ctx.Err()
+		return nil, nil, nil, ctx.Err()
 	case <-execCtx.Done():
 		cancelExec()
 		cleanupPipes()
 		go func() { _ = op.Wait() }()
-		return nil, errors.New("console is shutting down")
+		return nil, nil, nil, errors.New("console is shutting down")
 	}
 	if hs.err != nil {
 		cancelExec()
 		cleanupPipes()
+		// Wait briefly for dataDone so any final stderr bytes are flushed.
+		select {
+		case <-dataDone:
+		case <-time.After(300 * time.Millisecond):
+		}
 		go func() { _ = op.Wait() }()
-		return nil, fmt.Errorf("sftp handshake failed: %w", hs.err)
+		if detail := stderrBuf.LastLine(); detail != "" {
+			if strings.Contains(detail, "sftp-server is not installed") {
+				return nil, nil, nil, errSFTPServerMissing
+			}
+			return nil, nil, nil, errors.New(detail)
+		}
+		return nil, nil, nil, fmt.Errorf("sftp handshake failed: %w", hs.err)
 	}
 	root := path.Clean(hs.wd)
 	if root == "." || root == "/" || !strings.HasPrefix(root, "/home/") {
@@ -453,7 +625,7 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 		cancelExec()
 		cleanupPipes()
 		go func() { _ = op.Wait() }()
-		return nil, errors.New("the SFTP home directory is not available on this instance")
+		return nil, nil, nil, errors.New("the SFTP home directory is not available on this instance")
 	}
 
 	sess := &sftpSession{
@@ -462,30 +634,7 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 		cancel: cancelExec, closePipes: cleanupPipes, lastUsed: time.Now(),
 		uploads: map[uint64]*sftpUpload{}, downloads: map[uint64]*sftp.File{},
 	}
-	s.sftpMu.Lock()
-	if existing, ok := s.sftpSessions[key]; ok {
-		s.sftpMu.Unlock()
-		sess.shutdown()
-		go func() { _ = op.Wait() }()
-		existing.touch()
-		return existing, nil
-	}
-	s.sftpSessions[key] = sess
-	s.sftpMu.Unlock()
-
-	// If the guest process ends on its own, drop the session so a reconnect
-	// starts fresh instead of reusing a dead client.
-	go func() {
-		_ = op.Wait()
-		s.sftpMu.Lock()
-		if current, ok := s.sftpSessions[key]; ok && current == sess {
-			delete(s.sftpSessions, key)
-		}
-		s.sftpMu.Unlock()
-		sess.shutdown()
-		cleanupPipes()
-	}()
-	return sess, nil
+	return sess, op, cleanupPipes, nil
 }
 
 func sftpKeyHash(key string, sess *sftpSession) string {
@@ -569,6 +718,7 @@ type sftpMessage struct {
 	ID      uint64      `json:"id,omitempty"`
 	Op      string      `json:"op"`
 	OK      bool        `json:"ok,omitempty"`
+	Message string      `json:"message,omitempty"`
 	Error   string      `json:"error,omitempty"`
 	Path    string      `json:"path,omitempty"`
 	Dest    string      `json:"dest,omitempty"`
@@ -685,7 +835,9 @@ func (s *Server) handleSFTPSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cleanup()
 
-	sess, err := s.openSFTP(r.Context(), r, instName)
+	sess, err := s.openSFTPWithStatus(r.Context(), r, instName, func(status string) {
+		_ = conn.send(sftpMessage{Op: "status", OK: true, Message: status})
+	})
 	if err != nil {
 		conn.sendError(err)
 		return

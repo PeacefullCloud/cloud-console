@@ -50,12 +50,19 @@ func tempName(prefix string) string {
 // actually starts lets the old copy go. A failure at any earlier point puts
 // the original back and removes the half-finished import.
 func restoreInstance(ctx context.Context, host restoreHost, name string, r io.Reader, progress func(pct int, msg string)) (restoreOutcome, error) {
+	return restoreInstanceOpts(ctx, host, name, r, false, progress)
+}
+
+func restoreInstanceOpts(ctx context.Context, host restoreHost, name string, r io.Reader, failIfExists bool, progress func(pct int, msg string)) (restoreOutcome, error) {
 	var out restoreOutcome
 
 	existing, err := host.Instance(name)
 	hadExisting := err == nil
 	if err != nil && !incus.IsNotFound(err) {
 		return out, fmt.Errorf("look up %s: %w", name, err)
+	}
+	if failIfExists && hadExisting {
+		return out, fmt.Errorf("instance %s already exists", name)
 	}
 	wasRunning := hadExisting && existing.Status == "Running"
 

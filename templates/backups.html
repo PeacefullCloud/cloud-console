@@ -196,10 +196,12 @@
               <td>
                 {{if canWrite $.User}}
                 <div class="row-tight">
-                  <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/restore" data-confirm="Restore {{.InstanceName}} from off-site snapshot {{.SnapshotID}}?">
-                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                    <button class="btn btn-sm" type="submit">Restore</button>
-                  </form>
+                  <button class="btn btn-sm" type="button"
+                          data-open-restore-modal
+                          data-restore-action="/instances/{{.InstanceName}}/restic/{{.ID}}/restore"
+                          data-restore-source="{{.InstanceName}}"
+                          data-restore-label="off-site snapshot {{.SnapshotID}}{{if .BackupName}} ({{.BackupName}}){{end}}"
+                          data-restore-next="/backups?tab=jobs">Restore</button>
                   <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/delete" data-confirm="Delete snapshot {{.SnapshotID}} from {{.DestinationName}}?">
                     <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
                     <input type="hidden" name="next" value="/backups?tab=jobs">
@@ -261,11 +263,12 @@
                 {{else if canWrite $.User}}
                 <div class="row-tight">
                   {{if or .LocalExists .InS3}}
-                  <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/restore"
-                        data-confirm="Restore {{.InstanceName}} from {{.Name}}? The instance is deleted and re-created.">
-                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                    <button class="btn btn-sm" type="submit">Restore</button>
-                  </form>
+                  <button class="btn btn-sm" type="button"
+                          data-open-restore-modal
+                          data-restore-action="/instances/{{.InstanceName}}/backups/{{.Name}}/restore"
+                          data-restore-source="{{.InstanceName}}"
+                          data-restore-label="local backup {{.Name}}"
+                          data-restore-next="/backups?tab=jobs">Restore</button>
                   {{end}}
                   <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/delete"
                         data-confirm="Delete backup {{.Name}}?">
@@ -416,6 +419,8 @@
     {{template "read_only_note" .}}
     {{end}}
   </section>
+
+  {{template "restore_modal" .}}
 
   {{if canWrite .User}}
   <dialog class="modal" id="add-destination-modal" aria-labelledby="add-dest-title">
