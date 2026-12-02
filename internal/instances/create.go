@@ -2,6 +2,8 @@ package instances
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -647,29 +649,10 @@ func (s *Service) Rename(ctx context.Context, oldName, newName string) error {
 		return err
 	}
 
-	// Move console metadata across to the new name.
-	if meta, err := s.app.DB.GetInstanceMeta(oldName); err == nil {
-		meta.Name = newName
-		_ = s.app.DB.SaveInstanceMeta(meta)
-		_ = s.app.DB.DeleteInstanceMeta(oldName)
-	}
-	if domains, err := s.app.DB.ListDomainsForInstance(oldName); err == nil {
-		for _, d := range domains {
-			_ = s.app.DB.DeleteDomain(d.ID)
-			_, _ = s.app.DB.CreateDomain(newName, d.Domain, d.Port)
-		}
-	}
-	if err := s.app.DB.RenameSnapshots(oldName, newName); err != nil {
-		s.app.Log.Warn("could not move snapshot metadata", "err", err)
-	}
-	if err := s.app.DB.RenameBackups(oldName, newName); err != nil {
-		s.app.Log.Warn("could not move backup metadata", "err", err)
-	}
-	if err := s.app.DB.RenameResticSnapshots(oldName, newName); err != nil {
-		s.app.Log.Warn("could not move restic snapshot metadata", "err", err)
-	}
-	if err := s.app.DB.RenameMetrics(oldName, newName); err != nil {
-		s.app.Log.Warn("could not move metrics history", "err", err)
+	// Atomically move console metadata, domains, snapshots, backups, restic
+	// snapshots, metrics, and dedicated IP assignments to the new name.
+	if err := s.app.DB.RenameInstance(oldName, newName); err != nil {
+		s.app.Log.Warn("could not move console metadata on rename", "from", oldName, "to", newName, "err", err)
 	}
 	s.renameDedicatedIPs(ctx, oldName, newName)
 	if s.archives != nil {
@@ -892,14 +875,15 @@ func (s *Service) AttachVolume(ctx context.Context, instanceName, volName, mount
 		return fmt.Errorf("%w: no storage pool is configured", ErrInvalidSpec)
 	}
 
-	fullVolName := instanceName + "-" + volName
-	createdVol := false
+	fullVolName, err := uniqueVolumeName(instanceName, volName)
+	if err != nil {
+		return fmt.Errorf("generate volume name: %w", err)
+	}
 	if err := s.app.Incus.CreateVolume(pool, fullVolName, sizeGB); err != nil {
-		if !incus.IsAlreadyExists(err) {
-			return fmt.Errorf("create volume: %w", err)
+		if incus.IsAlreadyExists(err) {
+			return fmt.Errorf("%w: storage volume %q already exists", ErrInvalidSpec, fullVolName)
 		}
-	} else {
-		createdVol = true
+		return fmt.Errorf("create volume: %w", err)
 	}
 
 	put := cloneInstancePut(inst)
@@ -910,12 +894,37 @@ func (s *Service) AttachVolume(ctx context.Context, instanceName, volName, mount
 		"path":   cleanMount,
 	}
 	if err := s.app.Incus.UpdateInstance(ctx, instanceName, put); err != nil {
-		if createdVol {
-			_ = s.app.Incus.DeleteVolume(pool, fullVolName)
-		}
+		_ = s.app.Incus.DeleteVolume(pool, fullVolName)
 		return err
 	}
 	return nil
+}
+
+// uniqueVolumeName creates a globally unique Incus custom volume name prefixed
+// with instanceName + "-" so DetachVolume can verify ownership while preventing
+// cross-tenant naming collisions (e.g. "web" + "db-data" vs "web-db" + "data").
+func uniqueVolumeName(instanceName, volName string) (string, error) {
+	var raw [4]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	suffix := hex.EncodeToString(raw[:])
+	// Keep the name within Incus's 63-character limit while preserving the
+	// instanceName + "-" prefix and random suffix.
+	prefix := instanceName + "-"
+	tail := "-" + suffix
+	maxMid := 63 - len(prefix) - len(tail)
+	if maxMid <= 0 {
+		return prefix + suffix, nil
+	}
+	mid := volName
+	if len(mid) > maxMid {
+		mid = strings.TrimRight(mid[:maxMid], "-")
+	}
+	if mid == "" {
+		return prefix + suffix, nil
+	}
+	return prefix + mid + tail, nil
 }
 
 // DetachVolume removes an attached custom disk device from an instance and

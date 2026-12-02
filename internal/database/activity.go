@@ -24,6 +24,19 @@ func (d *DB) ListActivity(limit, offset int) ([]models.Activity, error) {
 	return d.queryActivity(`ORDER BY id DESC LIMIT ? OFFSET ?`, limit, offset)
 }
 
+// ListActivityBefore returns recent activity with id < beforeID (or the newest
+// rows when beforeID <= 0), newest first. Keyset pagination stays O(limit) even
+// deep into large audit logs and avoids skipped/duplicate rows during exports.
+func (d *DB) ListActivityBefore(beforeID int64, limit int) ([]models.Activity, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	if beforeID > 0 {
+		return d.queryActivity(`WHERE id < ? ORDER BY id DESC LIMIT ?`, beforeID, limit)
+	}
+	return d.queryActivity(`ORDER BY id DESC LIMIT ?`, limit)
+}
+
 // ListActivityScoped returns the recent activity the scope may see.
 func (d *DB) ListActivityScoped(scope models.Scope, limit, offset int) ([]models.Activity, error) {
 	if scope.All() {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,14 +15,18 @@ import (
 )
 
 type fakeHost struct {
+	mu      sync.Mutex
 	snaps   map[string][]incusapi.InstanceSnapshot
 	created []string
 	deleted []string
+	listCnt map[string]int
 	failOn  string
 	now     time.Time
 }
 
 func (f *fakeHost) Instances(context.Context) ([]incusapi.InstanceFull, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []incusapi.InstanceFull
 	for name := range f.snaps {
 		out = append(out, incusapi.InstanceFull{Instance: incusapi.Instance{Name: name}})
@@ -30,10 +35,18 @@ func (f *fakeHost) Instances(context.Context) ([]incusapi.InstanceFull, error) {
 }
 
 func (f *fakeHost) Snapshots(name string) ([]incusapi.InstanceSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listCnt == nil {
+		f.listCnt = map[string]int{}
+	}
+	f.listCnt[name]++
 	return append([]incusapi.InstanceSnapshot(nil), f.snaps[name]...), nil
 }
 
 func (f *fakeHost) CreateSnapshot(_ context.Context, inst, snap string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if inst == f.failOn {
 		return errors.New("boom")
 	}
@@ -43,6 +56,8 @@ func (f *fakeHost) CreateSnapshot(_ context.Context, inst, snap string, _ bool) 
 }
 
 func (f *fakeHost) DeleteSnapshot(_ context.Context, inst, snap string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, inst+"/"+snap)
 	kept := f.snaps[inst][:0]
 	for _, s := range f.snaps[inst] {
@@ -54,14 +69,21 @@ func (f *fakeHost) DeleteSnapshot(_ context.Context, inst, snap string) error {
 	return nil
 }
 
-type fakeStore struct{ saved, removed []string }
+type fakeStore struct {
+	mu             sync.Mutex
+	saved, removed []string
+}
 
 func (f *fakeStore) SaveSnapshotMeta(m *models.SnapshotMeta) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.saved = append(f.saved, m.InstanceName+"/"+m.Name)
 	return nil
 }
 
 func (f *fakeStore) DeleteSnapshotMeta(i, n string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removed = append(f.removed, i+"/"+n)
 	return nil
 }
@@ -143,6 +165,9 @@ func TestSchedulerNewSnapshotCountsTowardsRetention(t *testing.T) {
 
 	if len(h.snaps["web"]) != 1 || h.snaps["web"][0].Name == "auto-old" {
 		t.Errorf("want only the new snapshot left, got %+v", h.snaps["web"])
+	}
+	if h.listCnt["web"] != 1 {
+		t.Errorf("expected 1 Snapshots RPC (no re-list after create), got %d", h.listCnt["web"])
 	}
 }
 

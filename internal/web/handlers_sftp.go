@@ -141,6 +141,7 @@ func (u *sftpUpload) abort() {
 		close(u.ch)
 	}
 	u.mu.Unlock()
+	<-u.done
 	_ = u.file.Close()
 }
 
@@ -238,17 +239,87 @@ func (sess *sftpSession) resolve(p string) (string, error) {
 		return "", errSFTPPath
 	}
 	if sess.client != nil {
-		if real, err := sess.client.RealPath(p); err == nil {
-			real = path.Clean(real)
-			if !withinRoot(sess.root, real) {
+		return sess.evalWithinRoot(p)
+	}
+	return p, nil
+}
+
+// evalWithinRoot resolves any symlinks along p (including symlinked parents of
+// non-existent upload/mkdir/rename targets) and refuses any resolution outside
+// sess.root. Walking with Lstat+ReadLink in addition to RealPath guards against
+// SFTP servers whose RealPath is purely lexical or fails on missing leaves.
+func (sess *sftpSession) evalWithinRoot(p string) (string, error) {
+	const maxSymlinkHops = 16
+	cur := path.Clean(p)
+	for hops := 0; hops <= maxSymlinkHops; hops++ {
+		if !withinRoot(sess.root, cur) {
+			return "", errSFTPPath
+		}
+		if cur == sess.root {
+			if real, err := sess.client.RealPath(cur); err == nil {
+				real = path.Clean(real)
+				if !withinRoot(sess.root, real) {
+					return "", errSFTPPath
+				}
+				return real, nil
+			}
+			return cur, nil
+		}
+		rel := strings.TrimPrefix(cur, sess.root)
+		rel = strings.TrimPrefix(rel, "/")
+		parts := strings.Split(rel, "/")
+
+		prefix := sess.root
+		restarted := false
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			next := path.Join(prefix, part)
+			fi, err := sess.client.Lstat(next)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					// Ancestors up to prefix exist and are symlink-free inside
+					// sess.root; rejoin the non-existent tail and verify bounds.
+					tail := append([]string{prefix}, parts[i:]...)
+					resolved := path.Clean(path.Join(tail...))
+					if !withinRoot(sess.root, resolved) {
+						return "", errSFTPPath
+					}
+					return resolved, nil
+				}
 				return "", errSFTPPath
 			}
-			return real, nil
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if hops == maxSymlinkHops {
+					return "", errors.New("too many symbolic links")
+				}
+				target, err := sess.client.ReadLink(next)
+				if err != nil {
+					return "", errSFTPPath
+				}
+				if !strings.HasPrefix(target, "/") {
+					target = path.Join(prefix, target)
+				}
+				tail := append([]string{target}, parts[i+1:]...)
+				cur = path.Clean(path.Join(tail...))
+				restarted = true
+				break
+			}
+			prefix = next
+		}
+		if !restarted {
+			if real, err := sess.client.RealPath(prefix); err == nil {
+				real = path.Clean(real)
+				if !withinRoot(sess.root, real) {
+					return "", errSFTPPath
+				}
+				return real, nil
+			}
+			return prefix, nil
 		}
 	}
-	// The target may not exist yet (an upload/mkdir destination); the lexical
-	// containment check above is authoritative in that case.
-	return p, nil
+	return "", errors.New("too many symbolic links")
 }
 
 func withinRoot(root, p string) bool {
@@ -392,6 +463,13 @@ func (s *Server) openSFTP(ctx context.Context, r *http.Request, name string) (*s
 		uploads: map[uint64]*sftpUpload{}, downloads: map[uint64]*sftp.File{},
 	}
 	s.sftpMu.Lock()
+	if existing, ok := s.sftpSessions[key]; ok {
+		s.sftpMu.Unlock()
+		sess.shutdown()
+		go func() { _ = op.Wait() }()
+		existing.touch()
+		return existing, nil
+	}
 	s.sftpSessions[key] = sess
 	s.sftpMu.Unlock()
 
@@ -698,7 +776,7 @@ func (s *Server) handleSFTPWrite(conn *sftpConn, sess *sftpSession, frame []byte
 // the reader loop).
 func sftpOpHasResponse(op string) bool {
 	switch op {
-	case "ping", "list", "upload_begin", "upload_end", "download_begin":
+	case "ping", "list", "upload_begin", "upload_end", "upload_abort", "download_begin":
 		return true
 	}
 	return false
@@ -843,6 +921,18 @@ func (s *Server) handleSFTPControl(conn *sftpConn, sess *sftpSession, msg sftpMe
 			return err
 		}
 		return conn.send(sftpMessage{ID: msg.ID, Op: "upload_end", OK: true})
+
+	case "upload_abort":
+		sess.transfers.Lock()
+		u := sess.uploads[msg.ID]
+		if u != nil {
+			delete(sess.uploads, msg.ID)
+		}
+		sess.transfers.Unlock()
+		if u != nil {
+			u.abort()
+		}
+		return conn.send(sftpMessage{ID: msg.ID, Op: "upload_abort", OK: true})
 
 	case "download_begin":
 		sess.transfers.Lock()
@@ -1073,6 +1163,40 @@ func sanitizeDownloadFilename(name string) string {
 	return b.String()
 }
 
+// reapIdleSFTP periodically shuts down SFTP sessions that have been idle longer
+// than sftpIdleTimeout (such as sessions created by HTTP downloads without an
+// active WebSocket panel).
+func (s *Server) reapIdleSFTP() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.consoleCtx.Done():
+			return
+		case <-ticker.C:
+			s.sftpMu.Lock()
+			var stale []*sftpSession
+			for k, sess := range s.sftpSessions {
+				if sess.idle() <= sftpIdleTimeout {
+					continue
+				}
+				sess.transfers.Lock()
+				busy := len(sess.uploads) > 0 || len(sess.downloads) > 0
+				sess.transfers.Unlock()
+				if busy {
+					continue
+				}
+				stale = append(stale, sess)
+				delete(s.sftpSessions, k)
+			}
+			s.sftpMu.Unlock()
+			for _, sess := range stale {
+				sess.shutdown()
+			}
+		}
+	}
+}
+
 // handleSFTPDownload streams a file directly over HTTP using sftp.File.WriteTo
 // (concurrent pipelined SFTP reads) so downloads bypass WebSocket framing.
 func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
@@ -1084,8 +1208,17 @@ func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	if userFrom(r) == nil {
+	user := userFrom(r)
+	if user == nil {
 		http.Error(w, "no console session", http.StatusUnauthorized)
+		return
+	}
+	if !s.consoleRequestAllowed(r) {
+		http.Error(w, "request origin not allowed", http.StatusForbidden)
+		return
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		http.Error(w, "cross-site download is not allowed", http.StatusForbidden)
 		return
 	}
 	reqPath := r.URL.Query().Get("path")
@@ -1093,6 +1226,12 @@ func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing path", http.StatusBadRequest)
 		return
 	}
+
+	if !s.consoleAcquire(user.ID) {
+		http.Error(w, "too many open console sessions", http.StatusTooManyRequests)
+		return
+	}
+	defer s.consoleRelease(user.ID)
 
 	sess, err := s.openSFTP(r.Context(), r, r.PathValue("name"))
 	if err != nil {

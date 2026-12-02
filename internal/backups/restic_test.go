@@ -283,6 +283,93 @@ exit 0
 	}
 }
 
+func TestRepoURLForInstanceNormalisesSFTP(t *testing.T) {
+	cases := []struct {
+		name string
+		kind string
+		url  string
+		want string
+	}{
+		// Restic rejects `sftp:user@host/path` (no colon before the path) and
+		// ignores a port written as `sftp:user@host:23/path`.
+		{"scp-like path", "sftp", "sftp:u488682@box.example.com/backups", "sftp://u488682@box.example.com/backups/vm1"},
+		{"scp-like port", "sftp", "sftp:u488682@box.example.com:23/backups", "sftp://u488682@box.example.com:23/backups/vm1"},
+		{"absolute path", "sftp", "sftp:u488682@box.example.com:/srv/backups", "sftp://u488682@box.example.com//srv/backups/vm1"},
+		{"url form", "sftp", "sftp://u488682@box.example.com:23/backups", "sftp://u488682@box.example.com:23/backups/vm1"},
+		{"local untouched", "local", "/srv/repo", "/srv/repo/vm1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RepoURLForInstance(&models.BackupDestination{Kind: tc.kind, RepoURL: tc.url}, "vm1")
+			if got != tc.want {
+				t.Fatalf("RepoURLForInstance() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResticCheckEmptyDestinationContactsRepository(t *testing.T) {
+	dir := t.TempDir()
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	db, err := database.Open(filepath.Join(dir, "console.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfg := &config.Config{DataDir: dir}
+	app := &core.App{Cfg: cfg, DB: db, Jobs: jobs.New(db, log, 1), Log: log}
+	svc := New(app)
+	u, err := db.CreateUser("admin", "pw", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destID, err := db.CreateBackupDestination(&models.BackupDestination{
+		UserID: u.ID, Name: "sftp", Kind: "sftp",
+		RepoURL: "sftp:u1@box.example.com/backups", RepoPassword: "pw", SFTPPassword: "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(resticMaintenancePayload{DestinationID: destID})
+	job := &models.Job{ID: "verify", Payload: string(payload)}
+
+	writeRestic := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	// An empty repository is a successful verification, but only after restic
+	// actually reached the storage backend.
+	svc.SetResticBinary(writeRestic("restic-empty", "#!/bin/sh\necho 'Fatal: unable to open config file' >&2\nexit 10\n"))
+	if err := svc.handleResticCheck(context.Background(), job); err != nil {
+		t.Fatalf("empty repo check: %v", err)
+	}
+	dest, err := db.GetBackupDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(dest.LastCheckStatus, "reachable") {
+		t.Fatalf("LastCheckStatus = %q, want a reachable repository", dest.LastCheckStatus)
+	}
+
+	// A credentials or connection failure must no longer be reported as ok.
+	svc.SetResticBinary(writeRestic("restic-fail", "#!/bin/sh\necho 'Fatal: authentication failed' >&2\nexit 1\n"))
+	if err := svc.handleResticCheck(context.Background(), job); err == nil {
+		t.Fatal("expected check to fail when the backend rejects the connection")
+	}
+	dest, err = db.GetBackupDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(dest.LastCheckStatus, "failed:") {
+		t.Fatalf("LastCheckStatus = %q, want failed", dest.LastCheckStatus)
+	}
+}
+
 func TestMapResticExitCodes(t *testing.T) {
 	runExit := func(code int) error {
 		cmd := exec.Command("sh", "-c", "exit "+string(rune('0'+code)))

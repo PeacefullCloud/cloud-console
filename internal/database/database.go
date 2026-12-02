@@ -32,16 +32,21 @@ type DB struct {
 // Open opens (creating if needed) the SQLite database at path and applies any
 // pending migrations.
 func Open(path string, log *slog.Logger) (*DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
+	// _txlock=immediate ensures write transactions acquire the write lock up
+	// front and honour busy_timeout instead of failing immediately with
+	// SQLITE_BUSY when upgrading a deferred read transaction.
+	dsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
 
 	raw, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	// SQLite handles one writer; a small pool avoids lock churn.
-	raw.SetMaxOpenConns(4)
-	raw.SetMaxIdleConns(4)
+	// SQLite allows one writer at a time; a single pooled connection in WAL
+	// mode eliminates in-process SQLITE_BUSY contention cleanly while
+	// busy_timeout handles external readers (such as backups).
+	raw.SetMaxOpenConns(1)
+	raw.SetMaxIdleConns(1)
 	raw.SetConnMaxLifetime(time.Hour)
 
 	if err := raw.Ping(); err != nil {

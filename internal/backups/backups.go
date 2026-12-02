@@ -39,6 +39,7 @@ var (
 	ErrNotFound   = errors.New("backup not found")
 	ErrNoS3       = errors.New("no S3 target is configured")
 	ErrArchiveGon = errors.New("the backup archive is no longer available")
+	ErrQuota      = errors.New("instance limit reached")
 )
 
 // Backup is a backup joined with the state of its archive.
@@ -75,6 +76,7 @@ type Service struct {
 	s3        *s3Target
 	notifier  Notifier
 	resticBin string
+	restoreMu sync.Mutex
 }
 
 // New creates the backup service. When S3 is not configured the service still
@@ -151,7 +153,7 @@ func (s *Service) List(ctx context.Context, instanceName string) ([]Backup, erro
 // InProgress reports whether a backup job (create, export or restore) is
 // currently queued or running for the given backup.
 func (s *Service) InProgress(instanceName, name string) bool {
-	jobs, err := s.app.DB.ListActiveJobs()
+	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore)
 	if err != nil {
 		return false
 	}
@@ -159,17 +161,8 @@ func (s *Service) InProgress(instanceName, name string) bool {
 		if job.Target != instanceName {
 			continue
 		}
-		switch job.Kind {
-		case JobCreate, JobExport, JobRestore:
-		default:
-			continue
-		}
-		payload, err := s.app.DB.JobPayload(job.ID)
-		if err != nil {
-			continue
-		}
 		var p backupPayload
-		if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		if err := json.Unmarshal([]byte(job.Payload), &p); err != nil {
 			continue
 		}
 		if p.Name == name {
@@ -181,23 +174,14 @@ func (s *Service) InProgress(instanceName, name string) bool {
 
 // markBusy flags every backup that currently has a job in flight.
 func (s *Service) markBusy(out []Backup) {
-	jobs, err := s.app.DB.ListActiveJobs()
+	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore)
 	if err != nil {
 		return
 	}
-	busy := map[string]bool{}
+	busy := make(map[string]bool, len(jobs))
 	for _, job := range jobs {
-		switch job.Kind {
-		case JobCreate, JobExport, JobRestore:
-		default:
-			continue
-		}
-		payload, err := s.app.DB.JobPayload(job.ID)
-		if err != nil {
-			continue
-		}
 		var p backupPayload
-		if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		if err := json.Unmarshal([]byte(job.Payload), &p); err != nil {
 			continue
 		}
 		busy[p.Instance+"\x00"+p.Name] = true
@@ -216,20 +200,43 @@ func (s *Service) All(ctx context.Context, scope models.Scope) ([]Backup, error)
 		return nil, err
 	}
 
-	// One Incus call per instance, not per backup.
-	perInstance := map[string]map[string]bool{}
-	lookup := func(instance string) map[string]bool {
-		if names, ok := perInstance[instance]; ok {
-			return names
+	// Prefetch Incus backup listings once per distinct instance in parallel.
+	instances := make([]string, 0)
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if !seen[r.InstanceName] {
+			seen[r.InstanceName] = true
+			instances = append(instances, r.InstanceName)
 		}
-		names := map[string]bool{}
-		if raw, err := s.app.Incus.Backups(instance); err == nil {
-			for _, b := range raw {
-				names[b.Name] = true
+	}
+	perInstance := make(map[string]map[string]bool, len(instances))
+	const maxConcurrent = 8
+	sem := make(chan struct{}, maxConcurrent)
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+	for _, inst := range instances {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			names := map[string]bool{}
+			if raw, err := s.app.Incus.Backups(name); err == nil {
+				for _, b := range raw {
+					names[b.Name] = true
+				}
 			}
-		}
-		perInstance[instance] = names
-		return names
+			mu.Lock()
+			perInstance[name] = names
+			mu.Unlock()
+		}(inst)
+	}
+	wg.Wait()
+
+	lookup := func(instance string) map[string]bool {
+		return perInstance[instance]
 	}
 
 	out := make([]Backup, 0, len(rows))
@@ -441,14 +448,20 @@ func (s *Service) handleExport(ctx context.Context, job *models.Job) error {
 		return err
 	}
 
-	// Re-create a local archive from Incus when the local copy is missing.
+	// When the local archive is missing, check whether it is already safely in
+	// S3 before touching Incus. If it was previously exported and then removed
+	// from S3 too, refuse to silently overwrite the old record with fresh state.
 	if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-		s.app.Jobs.Progress(job.ID, 10, "Local archive missing, re-creating it")
-
 		row, err := s.app.DB.GetBackup(payload.Instance, payload.Name)
-		if err == nil && row.S3Key != "" && !s.s3.Exists(ctx, row.S3Key) {
+		if err == nil && row.S3Key != "" {
+			if s.s3.Exists(ctx, row.S3Key) {
+				s.app.Jobs.Progress(job.ID, 100, "Archive already exists in object storage")
+				return s.app.DB.UpdateBackupStatus(payload.Instance, payload.Name, "complete", "", row.SizeBytes, row.S3Key)
+			}
 			return ErrArchiveGon
 		}
+
+		s.app.Jobs.Progress(job.ID, 10, "Local archive missing, re-creating it")
 
 		if err := s.app.Incus.CreateBackup(ctx, payload.Instance, incusapi.InstanceBackupsPost{
 			Name: payload.Name, CompressionAlgorithm: "gzip",
@@ -753,14 +766,24 @@ func (s *Service) InstanceRenamed(oldName, newName string) {
 func (s *Service) InstanceDeleted(ctx context.Context, name string) {
 	if s.s3 != nil {
 		if rows, err := s.app.DB.ListBackupsForInstance(name); err == nil {
+			const maxConcurrent = 8
+			sem := make(chan struct{}, maxConcurrent)
+			var wg sync.WaitGroup
 			for _, row := range rows {
 				if row.S3Key == "" {
 					continue
 				}
-				if err := s.s3.Delete(ctx, row.S3Key); err != nil {
-					s.app.Log.Warn("could not delete offsite backup of a deleted instance", "key", row.S3Key, "err", err)
-				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(key string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if err := s.s3.Delete(ctx, key); err != nil {
+						s.app.Log.Warn("could not delete offsite backup of a deleted instance", "key", key, "err", err)
+					}
+				}(row.S3Key)
 			}
+			wg.Wait()
 		}
 	}
 

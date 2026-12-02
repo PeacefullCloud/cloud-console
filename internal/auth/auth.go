@@ -28,6 +28,19 @@ const (
 	RoleViewer   = "viewer"
 )
 
+// dummyPasswordHash is a valid bcrypt hash at bcrypt.DefaultCost so
+// VerifyCredentials spends the same CPU time for unknown usernames as for real
+// accounts.
+var dummyPasswordHash []byte
+
+func init() {
+	h, err := bcrypt.GenerateFromPassword([]byte("console-timing-equalizer"), bcrypt.DefaultCost)
+	if err != nil {
+		panic("auth: generate dummy bcrypt hash: " + err.Error())
+	}
+	dummyPasswordHash = h
+}
+
 // Errors returned to callers (and mapped to friendly UI messages).
 var (
 	ErrInvalidCredentials = errors.New("invalid username or password")
@@ -202,7 +215,7 @@ func (s *Service) VerifyCredentials(username, password, ip string) (*models.User
 	if err != nil {
 		if errors.Is(err, database.ErrNotFound) {
 			// Spend the same time as a real check to avoid user enumeration.
-			_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidin"), []byte(password))
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
 			s.RecordLoginFailure(username, ip)
 			return nil, ErrInvalidCredentials
 		}
@@ -256,13 +269,11 @@ func (s *Service) Logout(token string) error {
 }
 
 // ChangePassword updates a user's password and invalidates other sessions.
+// Verification of the current password is routed through ConfirmPassword so
+// wrong guesses are throttled per user.
 func (s *Service) ChangePassword(userID int64, current, next string) error {
-	user, err := s.db.GetUser(userID)
-	if err != nil {
+	if err := s.ConfirmPassword(userID, current); err != nil {
 		return err
-	}
-	if !VerifyPassword(user.PasswordHash, current) {
-		return ErrInvalidCredentials
 	}
 	if len(next) < 8 {
 		return fmt.Errorf("password must be at least 8 characters")

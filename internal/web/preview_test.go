@@ -241,10 +241,16 @@ func previewPages() []previewPage {
 			},
 		}},
 		{file: "backups", page: "backups", data: backupsData{
-			baseData:   base,
-			S3Enabled:  true,
-			S3Bucket:   "incus-backups",
-			TotalBytes: 1500 << 20,
+			baseData:         base,
+			S3Enabled:        true,
+			S3Bucket:         "incus-backups",
+			TotalBytes:       1500 << 20,
+			BackupJobsActive: true,
+			BackupJobs: []models.Job{
+				{ID: "a1b2c3d4e5f6", Kind: "restic.backup", Target: "wp-example", Status: "running", Progress: 64, Message: "Streaming to Hetzner Box (64%)", CreatedAt: time.Now().Add(-2 * time.Minute)},
+				{ID: "f6e5d4c3b2a1", Kind: "restic.backup", Target: "api-demo", Status: "failed", Progress: 100, Message: "Failed", Error: "incorrect restic repository password", CreatedAt: time.Now().Add(-26 * time.Hour)},
+				{ID: "123456789abc", Kind: "restic.check", Target: "dest:Hetzner Box", Status: "done", Progress: 100, Message: "Completed", CreatedAt: time.Now().Add(-30 * time.Hour)},
+			},
 			Backups: []backups.Backup{
 				{Name: "wp-example-20261007-0200", InstanceName: "wp-example", Status: "complete", SizeBytes: 512 << 20, CreatedAt: time.Now().Add(-15 * time.Hour), CreatedBy: "admin", LocalExists: true, InS3: true},
 				{Name: "api-demo-20261006-0200", InstanceName: "api-demo", Status: "complete", SizeBytes: 220 << 20, CreatedAt: time.Now().Add(-39 * time.Hour), CreatedBy: "admin", LocalExists: true, InS3: true},

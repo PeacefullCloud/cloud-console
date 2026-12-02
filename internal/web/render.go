@@ -32,18 +32,20 @@ type Renderer struct {
 
 	pages map[string]string
 
-	mu    sync.RWMutex
-	cache map[string]*template.Template
+	mu              sync.RWMutex
+	cache           map[string]*template.Template
+	standaloneCache map[string]*template.Template
 }
 
 // NewRenderer prepares the renderer from an embedded (or on-disk) file system.
 func NewRenderer(fsys fs.FS, dev bool, log *slog.Logger) (*Renderer, error) {
 	r := &Renderer{
-		fsys:  fsys,
-		dev:   dev,
-		log:   log,
-		pages: map[string]string{},
-		cache: map[string]*template.Template{},
+		fsys:            fsys,
+		dev:             dev,
+		log:             log,
+		pages:           map[string]string{},
+		cache:           map[string]*template.Template{},
+		standaloneCache: map[string]*template.Template{},
 	}
 
 	if err := r.discover(); err != nil {
@@ -113,11 +115,18 @@ func (r *Renderer) set(page string) (*template.Template, error) {
 	return parsed, nil
 }
 
-// Render writes a page using the layout.
+// Render writes a page using the layout. The template is executed into a buffer
+// first so an error leaves the response untouched and lets the caller return a
+// clean HTTP 500 instead of writing into a 200 response.
 func (r *Renderer) Render(w http.ResponseWriter, status int, page string, data any) error {
+	var buf strings.Builder
+	if err := r.Execute(&buf, page, data); err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	return r.Execute(w, page, data)
+	_, err := io.WriteString(w, buf.String())
+	return err
 }
 
 // Execute renders a full page into any writer.
@@ -162,13 +171,41 @@ func (r *Renderer) ExecutePartial(w io.Writer, page, templateName string, data a
 
 // RenderStandalone writes a page that does not use the shared layout (login).
 func (r *Renderer) RenderStandalone(w http.ResponseWriter, file, templateName string, data any) error {
+	var buf strings.Builder
+	if err := r.ExecuteStandalone(&buf, file, templateName, data); err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	return r.ExecuteStandalone(w, file, templateName, data)
+	_, err := io.WriteString(w, buf.String())
+	return err
+}
+
+func (r *Renderer) standaloneSet(file string) (*template.Template, error) {
+	if r.dev {
+		return template.New("").Funcs(r.funcMap()).ParseFS(r.fsys, file)
+	}
+	r.mu.RLock()
+	cached := r.standaloneCache[file]
+	r.mu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	parsed, err := template.New("").Funcs(r.funcMap()).ParseFS(r.fsys, file)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.standaloneCache == nil {
+		r.standaloneCache = map[string]*template.Template{}
+	}
+	r.standaloneCache[file] = parsed
+	r.mu.Unlock()
+	return parsed, nil
 }
 
 // ExecuteStandalone renders a layout-free page into any writer.
 func (r *Renderer) ExecuteStandalone(w io.Writer, file, templateName string, data any) error {
-	parsed, err := template.New("").Funcs(r.funcMap()).ParseFS(r.fsys, file)
+	parsed, err := r.standaloneSet(file)
 	if err != nil {
 		return err
 	}
@@ -420,6 +457,14 @@ func jobTitle(kind string) string {
 		return "Export backup"
 	case "backup.restore":
 		return "Restore backup"
+	case "restic.backup":
+		return "Restic backup"
+	case "restic.restore":
+		return "Restic restore"
+	case "restic.check":
+		return "Verify destination"
+	case "restic.prune":
+		return "Prune destination"
 	default:
 		return title(strings.ReplaceAll(kind, ".", " "))
 	}
@@ -431,7 +476,7 @@ func jobPill(status string) string {
 		return "pill-ok"
 	case "failed":
 		return "pill-err"
-	case "running":
+	case "running", "queued":
 		return "pill-info"
 	default:
 		return ""
@@ -498,7 +543,7 @@ func publicDetail(s string) string {
 	internal := []string{
 		"incus", "caddy", "qemu", "caddyfile", "config_file", "adapter",
 		"/etc/", "/home/", "/var/", "/tmp/", "unix.socket", "logger",
-		"pid=", "exit status", "permission denied",
+		"pid=", "exit status", "permission denied", "dial tcp", "dial unix", "sqlite",
 	}
 	for _, token := range internal {
 		if strings.Contains(lower, token) {

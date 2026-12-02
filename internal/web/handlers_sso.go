@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/peaceful/cloud-console/internal/auth"
 	"github.com/peaceful/cloud-console/internal/database"
@@ -15,9 +16,51 @@ import (
 
 // --- SSO sign-in ------------------------------------------------------------
 
+const (
+	ssoStartWindow     = time.Minute
+	ssoStartMaxPerIP   = 20
+	ssoStartMaxTracked = 4096
+)
+
+func (s *Server) allowSSOStart(ip string) bool {
+	now := time.Now()
+	cutoff := now.Add(-ssoStartWindow)
+
+	s.ssoStartMu.Lock()
+	defer s.ssoStartMu.Unlock()
+
+	if s.ssoStartHits == nil {
+		s.ssoStartHits = map[string][]time.Time{}
+	}
+	if len(s.ssoStartHits) > ssoStartMaxTracked {
+		for k, times := range s.ssoStartHits {
+			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+				delete(s.ssoStartHits, k)
+			}
+		}
+	}
+	hits := s.ssoStartHits[ip]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= ssoStartMaxPerIP {
+		s.ssoStartHits[ip] = kept
+		return false
+	}
+	s.ssoStartHits[ip] = append(kept, now)
+	return true
+}
+
 // handleSSOStart begins a sign-in at a provider. This is a plain navigation:
 // the browser must leave for the IdP, so HTMX plays no part.
 func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
+	if !s.allowSSOStart(s.clientIP(r)) {
+		http.Error(w, "too many sign-in attempts — try again shortly", http.StatusTooManyRequests)
+		return
+	}
 	providerID, err := strconv.ParseInt(r.PathValue("provider"), 10, 64)
 	if err != nil || providerID <= 0 {
 		s.setFlash(w, "err", "Unknown sign-in method.")
@@ -57,13 +100,10 @@ func (s *Server) handleSSOLink(w http.ResponseWriter, r *http.Request) {
 	// A hijacked session could otherwise plant a permanent back door by
 	// linking the attacker's identity, so ask for the password. Accounts that
 	// are SSO-only have no password they know.
-	if sso.PasswordAllowed(user.AuthMethod) {
-		fresh, gerr := s.App.DB.GetUser(user.ID)
-		if gerr != nil || !auth.VerifyPassword(fresh.PasswordHash, r.FormValue("current_password")) {
-			s.App.Activity.Record(user.Username, "Link SSO identity", "", "", auth.ErrInvalidCredentials)
-			s.fail(w, r, "/settings", errors.New("incorrect password"))
-			return
-		}
+	if err := s.confirmPassword(user, r); err != nil {
+		s.App.Activity.Record(user.Username, "Link SSO identity", "", "", err)
+		s.fail(w, r, "/settings", err)
+		return
 	}
 
 	if s.userLinkedToProvider(user.ID, providerID) {
@@ -340,14 +380,11 @@ func (s *Server) handleProviderDelete(w http.ResponseWriter, r *http.Request) {
 
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	name := ""
-	if p, err := s.App.DB.GetProvider(id); err == nil {
-		name = p.Name
-	}
-
-	var err error
-	if aerr := checkAdminAccess(r); aerr != nil {
-		err = aerr
-	} else {
+	err := checkAdminAccess(r)
+	if err == nil {
+		if p, gerr := s.App.DB.GetProvider(id); gerr == nil {
+			name = p.Name
+		}
 		err = s.SSO.DeleteProvider(id)
 	}
 	s.App.Activity.Record(actor.Username, "Delete SSO provider", name, "", err)
@@ -443,12 +480,14 @@ func (s *Server) handleUserMethod(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	method := strings.TrimSpace(r.FormValue("method"))
 
-	target, err := s.App.DB.GetUser(id)
+	var target *models.User
 	var notice string
+	err := checkAdminAccess(r)
 	if err == nil {
-		if aerr := checkAdminAccess(r); aerr != nil {
-			err = aerr
-		} else if !sso.ValidMethod(method) {
+		target, err = s.App.DB.GetUser(id)
+	}
+	if err == nil {
+		if !sso.ValidMethod(method) {
 			err = errors.New("unknown sign-in method")
 		} else if target.ID == actor.ID && method == sso.MethodSSO && !s.hasIdentity(actor.ID) {
 			err = errors.New("link a sign-in method to your account first — otherwise you lock yourself out")
@@ -481,12 +520,14 @@ func (s *Server) handleUserTOTPClear(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := int64(atoiDefault(r.PathValue("id"), 0))
-	target, err := s.App.DB.GetUser(id)
+	var target *models.User
 	var notice string
+	err := checkAdminAccess(r)
 	if err == nil {
-		if aerr := checkAdminAccess(r); aerr != nil {
-			err = aerr
-		} else if target.ID == actor.ID {
+		target, err = s.App.DB.GetUser(id)
+	}
+	if err == nil {
+		if target.ID == actor.ID {
 			err = errors.New("use the two-factor card below for your own account")
 		} else if !target.TOTPEnabled {
 			err = errors.New("two-factor is not on for " + target.Username)

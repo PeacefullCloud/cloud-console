@@ -50,9 +50,29 @@ func (d *DB) ListDedicatedIPsForInstance(name string) ([]models.DedicatedIP, err
 
 // ListDedicatedIPsByInstance groups assigned dedicated IPs by instance name.
 func (d *DB) ListDedicatedIPsByInstance() (map[string][]models.DedicatedIP, error) {
-	all, err := d.queryDedicatedIPs(
-		`SELECT ` + dedicatedIPCols + ` FROM dedicated_ips WHERE instance_name != '' ORDER BY id`,
+	return d.ListDedicatedIPsByInstanceScoped(models.Scope{Admin: true})
+}
+
+// ListDedicatedIPsByInstanceScoped groups assigned dedicated IPs visible to
+// scope by instance name so non-admin listings avoid scanning other tenants.
+func (d *DB) ListDedicatedIPsByInstanceScoped(scope models.Scope) (map[string][]models.DedicatedIP, error) {
+	var (
+		all []models.DedicatedIP
+		err error
 	)
+	if scope.All() {
+		all, err = d.queryDedicatedIPs(
+			`SELECT ` + dedicatedIPCols + ` FROM dedicated_ips WHERE instance_name != '' ORDER BY id`,
+		)
+	} else {
+		all, err = d.queryDedicatedIPs(`
+			SELECT dip.id, dip.public_ip, dip.listen_ip, dip.network, dip.label,
+			       dip.instance_name, dip.target_ip, dip.snat, dip.created_at, dip.assigned_at
+			FROM dedicated_ips dip
+			JOIN instances i ON i.name = dip.instance_name
+			WHERE dip.instance_name != '' AND i.owner_id = ?
+			ORDER BY dip.id`, scope.UserID)
+	}
 	if err != nil {
 		return nil, err
 	}

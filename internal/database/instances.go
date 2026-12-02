@@ -102,6 +102,33 @@ func (d *DB) DeleteInstanceMeta(name string) error {
 	return err
 }
 
+// RenameInstance atomically moves an instance's console metadata, domains,
+// snapshots, backups, restic snapshots, metrics, and dedicated IP assignments
+// to newName in a single SQLite transaction.
+func (d *DB) RenameInstance(oldName, newName string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`UPDATE instances SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`,
+		`UPDATE domains SET instance_name = ? WHERE instance_name = ?`,
+		`UPDATE snapshots SET instance_name = ? WHERE instance_name = ?`,
+		`UPDATE backups SET instance_name = ? WHERE instance_name = ?`,
+		`UPDATE restic_snapshots SET instance_name = ? WHERE instance_name = ?`,
+		`UPDATE metrics SET instance_name = ? WHERE instance_name = ?`,
+		`UPDATE dedicated_ips SET instance_name = ? WHERE instance_name = ?`,
+	}
+	for _, q := range stmts {
+		if _, err := tx.Exec(q, newName, oldName); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // SetPrimaryHost points an instance's primary hostname at a domain.
 func (d *DB) SetPrimaryHost(name, host string) error {
 	_, err := d.sql.Exec(

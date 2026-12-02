@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/peaceful/cloud-console/internal/models"
 )
@@ -90,9 +91,98 @@ func (d *DB) ListJobsScoped(scope models.Scope, limit int) ([]models.Job, error)
 	return d.queryJobs(`WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?`, scope.UserID, limit)
 }
 
+// ListBackupJobsScoped returns backup-related jobs visible to the scope,
+// active first and then newest first. Unlike the active-only tracker, this
+// keeps finished jobs around so the Backups page can show what happened even
+// after navigating away or restarting the console.
+func (d *DB) ListBackupJobsScoped(scope models.Scope, limit int) ([]models.Job, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 25
+	}
+	where := `(kind LIKE 'backup.%' OR kind LIKE 'restic.%')`
+	args := make([]any, 0, 2)
+	if !scope.All() {
+		where += ` AND owner_id = ?`
+		args = append(args, scope.UserID)
+	}
+	args = append(args, limit)
+	clause := `WHERE ` + where + `
+		ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END,
+		         created_at DESC LIMIT ?`
+	return d.queryJobs(clause, args...)
+}
+
+// DeleteFinishedBackupJobsScoped removes backup-job history visible to the
+// scope. Queued and running jobs are never deleted: the worker still needs
+// their rows to record progress and the final result.
+func (d *DB) DeleteFinishedBackupJobsScoped(scope models.Scope) (int64, error) {
+	query := `DELETE FROM jobs
+		WHERE (kind LIKE 'backup.%' OR kind LIKE 'restic.%')
+		  AND status NOT IN ('queued', 'running')`
+	args := make([]any, 0, 1)
+	if !scope.All() {
+		query += ` AND owner_id = ?`
+		args = append(args, scope.UserID)
+	}
+	res, err := d.sql.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// DeleteJobScoped removes one finished job visible to the scope.
+func (d *DB) DeleteJobScoped(scope models.Scope, id string) (int64, error) {
+	query := `DELETE FROM jobs WHERE id = ? AND status NOT IN ('queued', 'running')`
+	args := []any{id}
+	if !scope.All() {
+		query += ` AND owner_id = ?`
+		args = append(args, scope.UserID)
+	}
+	res, err := d.sql.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ListActiveJobs returns jobs that are queued or running.
 func (d *DB) ListActiveJobs() ([]models.Job, error) {
 	return d.queryJobs(`WHERE status IN ('queued', 'running') ORDER BY created_at`)
+}
+
+// ListActiveJobsWithPayloadByKinds returns queued or running jobs of the given
+// kinds along with their stored payloads in a single query, avoiding N+1
+// JobPayload lookups.
+func (d *DB) ListActiveJobsWithPayloadByKinds(kinds ...string) ([]models.Job, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(kinds))
+	args := make([]any, len(kinds))
+	for i, k := range kinds {
+		placeholders[i] = "?"
+		args[i] = k
+	}
+	rows, err := d.sql.Query(`
+		SELECT id, kind, target, payload
+		FROM jobs
+		WHERE status IN ('queued', 'running') AND kind IN (`+strings.Join(placeholders, ",")+`)
+		ORDER BY created_at`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []models.Job
+	for rows.Next() {
+		var j models.Job
+		if err := rows.Scan(&j.ID, &j.Kind, &j.Target, &j.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }
 
 // ListActiveJobsScoped returns queued or running jobs the scope may see.

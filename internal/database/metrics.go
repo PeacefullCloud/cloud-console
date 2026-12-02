@@ -1,6 +1,7 @@
 package database
 
 import (
+	"database/sql"
 	"time"
 
 	"github.com/peaceful/cloud-console/internal/models"
@@ -91,13 +92,37 @@ func (d *DB) LatestMetric(instanceName string) (*models.Metric, error) {
 // LatestMetricsMap returns the newest sample for every instance, keyed by
 // instance name. One query keeps the instances list fast.
 func (d *DB) LatestMetricsMap() (map[string]models.Metric, error) {
-	rows, err := d.sql.Query(`
-		SELECT m.instance_name, m.ts, m.cpu_pct, m.mem_used, m.mem_total,
-		       m.disk_used, m.disk_total, m.net_rx_bytes, m.net_tx_bytes
-		FROM metrics m
-		JOIN (
-			SELECT instance_name, MAX(ts) AS ts FROM metrics GROUP BY instance_name
-		) latest ON latest.instance_name = m.instance_name AND latest.ts = m.ts`)
+	return d.LatestMetricsMapScoped(models.Scope{Admin: true})
+}
+
+// LatestMetricsMapScoped returns the newest sample for each instance visible to
+// scope, avoiding full-table grouping across other tenants on non-admin lists.
+func (d *DB) LatestMetricsMapScoped(scope models.Scope) (map[string]models.Metric, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if scope.All() {
+		rows, err = d.sql.Query(`
+			SELECT m.instance_name, m.ts, m.cpu_pct, m.mem_used, m.mem_total,
+			       m.disk_used, m.disk_total, m.net_rx_bytes, m.net_tx_bytes
+			FROM metrics m
+			JOIN (
+				SELECT instance_name, MAX(ts) AS ts FROM metrics GROUP BY instance_name
+			) latest ON latest.instance_name = m.instance_name AND latest.ts = m.ts`)
+	} else {
+		rows, err = d.sql.Query(`
+			SELECT m.instance_name, m.ts, m.cpu_pct, m.mem_used, m.mem_total,
+			       m.disk_used, m.disk_total, m.net_rx_bytes, m.net_tx_bytes
+			FROM metrics m
+			JOIN (
+				SELECT m2.instance_name, MAX(m2.ts) AS ts
+				FROM metrics m2
+				JOIN instances i ON i.name = m2.instance_name
+				WHERE i.owner_id = ?
+				GROUP BY m2.instance_name
+			) latest ON latest.instance_name = m.instance_name AND latest.ts = m.ts`, scope.UserID)
+	}
 	if err != nil {
 		return nil, err
 	}

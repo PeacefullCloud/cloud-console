@@ -118,8 +118,9 @@ type Service struct {
 	log    *slog.Logger
 	states *stateStore
 
-	mu         sync.Mutex
-	discovered map[int64]discoveredProvider
+	mu            sync.Mutex
+	discovered    map[int64]discoveredProvider
+	discoveredGen uint64
 }
 
 type discoveredProvider struct {
@@ -145,6 +146,7 @@ func (s *Service) bustDiscovery() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.discovered = map[int64]discoveredProvider{}
+	s.discoveredGen++
 }
 
 // PublicProviders lists enabled providers for the sign-in page.
@@ -503,11 +505,12 @@ func (s *Service) Callback(ctx context.Context, providerID int64, code, state st
 // until the next provider write.
 func (s *Service) discover(p *models.SSOProvider) (discoveredProvider, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if cached, ok := s.discovered[p.ID]; ok && cached.issuer == p.Issuer && cached.clientID == p.ClientID {
+		s.mu.Unlock()
 		return cached, nil
 	}
+	gen := s.discoveredGen
+	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -523,7 +526,11 @@ func (s *Service) discover(p *models.SSOProvider) (discoveredProvider, error) {
 		verifier: provider.Verifier(&oidc.Config{ClientID: p.ClientID}),
 		endpoint: provider.Endpoint(),
 	}
-	s.discovered[p.ID] = cached
+	s.mu.Lock()
+	if s.discoveredGen == gen {
+		s.discovered[p.ID] = cached
+	}
+	s.mu.Unlock()
 	return cached, nil
 }
 

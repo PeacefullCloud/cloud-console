@@ -283,9 +283,21 @@ type backupsData struct {
 	Backups            []backups.Backup
 	ResticDestinations []models.BackupDestination
 	ResticSnapshots    []models.ResticSnapshot
+	BackupJobs         []models.Job
+	BackupJobsActive   bool
 	S3Enabled          bool
 	S3Bucket           string
 	TotalBytes         int64
+}
+
+// backupJobsData is the context for the live backup-job card. The field names
+// match backupsData so the same partial renders in the full page and in the
+// HTMX refresh response.
+type backupJobsData struct {
+	BackupJobs       []models.Job
+	BackupJobsActive bool
+	CSRF             string
+	User             *models.User
 }
 
 type domainsData struct {

@@ -17,6 +17,8 @@ var (
 	pathLabel = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 	pathID    = regexp.MustCompile(`^[0-9]{1,18}$`)
 	pathTab   = regexp.MustCompile(`^[a-z]{1,32}$`)
+	// Job IDs are 24 lowercase hex characters (see jobs.newID).
+	pathJobID = regexp.MustCompile(`^[0-9a-f]{24}$`)
 )
 
 var pathRules = map[string]*regexp.Regexp{

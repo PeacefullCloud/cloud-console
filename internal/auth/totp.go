@@ -122,11 +122,27 @@ func newTOTPChallenge(userID int64) (string, error) {
 	totpChallenges.Lock()
 	defer totpChallenges.Unlock()
 
+	const maxTOTPChallenges = 4096
+
 	now := time.Now()
 	for key, ch := range totpChallenges.items {
 		if now.After(ch.expires) {
 			delete(totpChallenges.items, key)
 		}
+	}
+	for len(totpChallenges.items) >= maxTOTPChallenges {
+		var oldestKey string
+		var oldestExp time.Time
+		for key, ch := range totpChallenges.items {
+			if oldestKey == "" || ch.expires.Before(oldestExp) {
+				oldestKey = key
+				oldestExp = ch.expires
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(totpChallenges.items, oldestKey)
 	}
 	totpChallenges.items[id] = totpChallenge{userID: userID, expires: now.Add(totpChallengeTTL)}
 	return id, nil

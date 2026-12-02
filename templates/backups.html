@@ -1,4 +1,79 @@
 {{define "title"}}Backups{{end}}
+
+{{- /* Live backup job history. Context: .BackupJobs and .BackupJobsActive.
+      The same partial serves the page and the HTMX refresh endpoint. */ -}}
+{{define "backup_jobs"}}
+<div id="backup-jobs" class="card mb-16"
+     hx-get="/backups/jobs"
+     hx-trigger="{{if .BackupJobsActive}}every 2s{{else}}every 15s{{end}}"
+     hx-target="this" hx-swap="outerHTML">
+  <div class="card-head">
+    <div class="grow">
+      <div class="card-title">Backup jobs</div>
+      <p class="card-sub">
+        Queued, running and recently finished backup operations, with live progress. Job status is stored with the job, so it stays visible when you move between pages.
+      </p>
+    </div>
+    {{if canWrite .User}}
+    <form method="post" action="/backups/jobs/clear" data-confirm="Clear all finished backup jobs from this list? Running jobs are kept.">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <button class="btn btn-sm" type="submit">Clear finished</button>
+    </form>
+    {{end}}
+  </div>
+  {{if .BackupJobs}}
+  <div class="table-wrap mt-12">
+    <table class="table">
+      <thead>
+        <tr><th>Job</th><th>Target</th><th>Status</th><th>Progress</th><th>Detail</th><th>Created</th><th class="tight"></th></tr>
+      </thead>
+      <tbody>
+        {{range .BackupJobs}}
+        <tr>
+          <td>
+            <div class="snap-name">{{jobTitle .Kind}}</div>
+            <div class="snap-meta mono">{{.ID}}</div>
+          </td>
+          <td class="mono muted">{{.Target}}</td>
+          <td><span class="pill {{jobPill .Status}}">{{.Status}}</span></td>
+          <td style="min-width:140px">
+            {{if eq .Status "running"}}
+            <div class="progress"><span style="width: {{.Progress}}%"></span></div>
+            {{else if eq .Status "queued"}}
+            <div class="progress"><span style="width: 2%"></span></div>
+            {{else if eq .Status "failed"}}
+            <div class="progress danger"><span style="width: 100%"></span></div>
+            {{else}}
+            <div class="progress"><span style="width: 100%"></span></div>
+            {{end}}
+          </td>
+          <td>
+            {{if .Error}}<div class="job-err">{{publicDetail .Error}}</div>{{end}}
+            {{if .Message}}<div class="job-msg">{{publicDetail .Message}}</div>{{end}}
+          </td>
+          <td class="muted nowrap">{{date .CreatedAt}}</td>
+          <td>
+            {{if and (canWrite $.User) (not (or (eq .Status "queued") (eq .Status "running")))}}
+            <form method="post" action="/backups/jobs/{{.ID}}/delete" data-confirm="Remove this backup job record?">
+              <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+              <button class="btn btn-sm btn-danger" type="submit">Remove</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty mt-12">
+    <h3>No backup jobs yet</h3>
+    <p>Create a local backup or stream one to a Restic destination to see its progress here.</p>
+  </div>
+  {{end}}
+</div>
+{{end}}
+
 {{define "content"}}
 <div class="wrap">
   <div class="page-head">
@@ -12,6 +87,9 @@
   </div>
 
   {{if .Error}}<div class="flash flash-err">{{.Error}}</div>{{end}}
+  {{if .Notice}}<div class="flash flash-ok">{{.Notice}}</div>{{end}}
+
+  {{template "backup_jobs" .}}
 
   {{if not .S3Enabled}}
   {{if not .ResticDestinations}}
@@ -59,7 +137,7 @@
         <input type="number" name="keep_weekly" value="4" min="0" title="Keep weekly snapshots" style="width:70px">
         <button class="btn btn-primary" type="submit">Add destination</button>
       </div>
-      <p class="hint mt-8" id="destination-hint">For SFTP destinations, an Ed25519 SSH keypair is generated automatically; paste its public key into your storage server's <code>authorized_keys</code>.</p>
+      <p class="hint mt-8" id="destination-hint">For SFTP use <code>sftp://user@host:port/path</code> (e.g. port 23 on Hetzner Storage Box). An Ed25519 keypair is generated automatically; paste its public key into your storage server's <code>authorized_keys</code>.</p>
     </form>
     {{end}}
 
@@ -164,7 +242,7 @@
           <tr>
             <td>
               <div class="snap-name">{{.Name}}</div>
-              {{if .Error}}<div class="snap-meta" style="color:var(--red)">{{.Error}}</div>{{end}}
+              {{if .Error}}<div class="snap-meta" style="color:var(--red)">{{publicDetail .Error}}</div>{{end}}
             </td>
             <td><a href="/instances/{{.InstanceName}}?tab=backups">{{.InstanceName}}</a></td>
             <td class="muted nowrap">{{date .CreatedAt}}</td>

@@ -284,43 +284,24 @@
   function navigate(p) { if (p) { return load(p); } }
 
   async function downloadOne(entry) {
-    if (!downloadPath || typeof window.fetch !== "function" || typeof window.ReadableStream !== "function") {
+    if (!downloadPath) {
       return downloadOneWS(entry);
     }
     var name = safeFileName(entry.name);
-    setStatus("Downloading " + name + "…", null, 0);
     var url = downloadPath + "?path=" + encodeURIComponent(entry.path);
-    var resp = await fetch(url, { credentials: "same-origin" });
-    if (!resp.ok) {
-      var errText = await resp.text();
-      throw new Error((errText || ("download failed (" + resp.status + ")")).trim());
-    }
-    var total = Number(resp.headers.get("Content-Length")) || entry.size || 0;
-    if (!resp.body || typeof resp.body.getReader !== "function") {
-      var blob = await resp.blob();
-      saveBlob(blob, name);
-      setStatus("Downloading " + name + " — 100%", null, 100);
-      return name;
-    }
-    var reader = resp.body.getReader();
-    var chunks = [];
-    var received = 0;
-    while (true) {
-      var step = await reader.read();
-      if (step.done) { break; }
-      chunks.push(step.value);
-      received += step.value.byteLength;
-      if (total > 0) {
-        var pct = Math.min(100, Math.round(received * 100 / total));
-        setStatus("Downloading " + name + " — " + pct + "%", null, pct);
-      } else {
-        setStatus("Downloading " + name + " — " + fmtSize(received), null, 50);
-      }
-    }
-    if (total > 0 && received !== total) {
-      throw new Error("download incomplete: received " + received + " of " + total + " bytes");
-    }
-    saveBlob(new Blob(chunks, { type: "application/octet-stream" }), name);
+    // Stream directly through the browser's native download manager so large
+    // files never buffer in JavaScript memory.
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setStatus("Started download: " + name);
+    // Brief stagger when downloading multiple selected files in one click so
+    // the browser does not suppress rapid consecutive downloads.
+    await new Promise(function (resolve) { setTimeout(resolve, 150); });
     return name;
   }
 
@@ -360,35 +341,51 @@
     var acked = 0;
     var inflight = [];
     setStatus("Uploading " + file.name + " — 0%", null, 0);
-    while (offset < file.size) {
-      var chunkOffset = offset;
-      var slice = new Uint8Array(await file.slice(chunkOffset, chunkOffset + CHUNK).arrayBuffer());
-      offset += slice.length;
-      var frame = new Uint8Array(16 + slice.length);
-      var view = new DataView(frame.buffer);
-      view.setBigUint64(0, BigInt(id));
-      view.setBigUint64(8, BigInt(chunkOffset));
-      frame.set(slice, 16);
-      var key = id + ":" + chunkOffset;
-      var chunkLen = slice.length;
-      var ack = (function (len) {
-        return withTimeout(new Promise(function (resolve, reject) {
-          writeWaits[key] = { resolve: resolve, reject: reject };
-        }), 60000).then(function () {
-          acked += len;
-          var pct = Math.round(acked * 100 / (file.size || 1));
-          setStatus("Uploading " + file.name + " — " + pct + "%", null, pct);
-        });
-      })(chunkLen);
-      ws.send(frame);
-      inflight.push(ack);
-      if (inflight.length >= UPLOAD_INFLIGHT) {
-        await inflight.shift();
+    try {
+      while (offset < file.size) {
+        var chunkOffset = offset;
+        var slice = new Uint8Array(await file.slice(chunkOffset, chunkOffset + CHUNK).arrayBuffer());
+        offset += slice.length;
+        var frame = new Uint8Array(16 + slice.length);
+        var view = new DataView(frame.buffer);
+        view.setBigUint64(0, BigInt(id));
+        view.setBigUint64(8, BigInt(chunkOffset));
+        frame.set(slice, 16);
+        var key = id + ":" + chunkOffset;
+        var chunkLen = slice.length;
+        var ack = (function (len, waitKey) {
+          return withTimeout(new Promise(function (resolve, reject) {
+            writeWaits[waitKey] = { resolve: resolve, reject: reject };
+          }), 60000).then(function () {
+            acked += len;
+            var pct = Math.round(acked * 100 / (file.size || 1));
+            setStatus("Uploading " + file.name + " — " + pct + "%", null, pct);
+          }, function (err) {
+            delete writeWaits[waitKey];
+            throw err;
+          });
+        })(chunkLen, key);
+        ws.send(frame);
+        inflight.push(ack);
+        if (inflight.length >= UPLOAD_INFLIGHT) {
+          await inflight.shift();
+        }
       }
+      await Promise.all(inflight);
+      await request({ op: "upload_end", id: id });
+      return file.name;
+    } catch (err) {
+      var prefix = id + ":";
+      Object.keys(writeWaits).forEach(function (k) {
+        if (k.indexOf(prefix) === 0) {
+          delete writeWaits[k];
+        }
+      });
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        request({ op: "upload_abort", id: id }).catch(function () {});
+      }
+      throw err;
     }
-    await Promise.all(inflight);
-    await request({ op: "upload_end", id: id });
-    return file.name;
   }
 
   // A small pool gives parallel, multi-threaded transfers without flooding

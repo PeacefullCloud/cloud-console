@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -145,31 +146,54 @@ func (i Instance) CPULabel() string {
 // Administrators see every instance Incus knows, including ones created
 // outside the console; everyone else sees only instances they own.
 func (s *Service) List(ctx context.Context, scope models.Scope) ([]Instance, error) {
-	fulls, err := s.app.Incus.Instances(ctx)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		wg           sync.WaitGroup
+		fulls        []incusapi.InstanceFull
+		incusErr     error
+		meta         map[string]models.InstanceMeta
+		domains      map[string][]models.Domain
+		dedicatedIPs map[string][]models.DedicatedIP
+		samples      map[string]models.Metric
+		dbErr        error
+	)
 
-	meta, err := s.app.DB.ListInstanceMetaScoped(scope)
-	if err != nil {
-		return nil, err
-	}
+	// Overlap the Incus IPC round trip with SQLite metadata reads.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		fulls, incusErr = s.app.Incus.Instances(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		var err error
+		meta, err = s.app.DB.ListInstanceMetaScoped(scope)
+		if err != nil {
+			dbErr = err
+			return
+		}
+		domains, err = s.app.DB.ListDomainsByInstanceScoped(scope)
+		if err != nil {
+			dbErr = err
+			return
+		}
+		dedicatedIPs, err = s.app.DB.ListDedicatedIPsByInstanceScoped(scope)
+		if err != nil {
+			s.app.Log.Warn("could not read dedicated IPs", "err", err)
+			dedicatedIPs = map[string][]models.DedicatedIP{}
+		}
+		samples, err = s.app.DB.LatestMetricsMapScoped(scope)
+		if err != nil {
+			s.app.Log.Warn("could not read latest metrics", "err", err)
+			samples = map[string]models.Metric{}
+		}
+	}()
+	wg.Wait()
 
-	domains, err := s.app.DB.ListDomainsByInstance()
-	if err != nil {
-		return nil, err
+	if incusErr != nil {
+		return nil, incusErr
 	}
-
-	dedicatedIPs, err := s.app.DB.ListDedicatedIPsByInstance()
-	if err != nil {
-		s.app.Log.Warn("could not read dedicated IPs", "err", err)
-		dedicatedIPs = map[string][]models.DedicatedIP{}
-	}
-
-	samples, err := s.app.DB.LatestMetricsMap()
-	if err != nil {
-		s.app.Log.Warn("could not read latest metrics", "err", err)
-		samples = map[string]models.Metric{}
+	if dbErr != nil {
+		return nil, dbErr
 	}
 
 	out := make([]Instance, 0, len(fulls))
@@ -189,35 +213,50 @@ func (s *Service) List(ctx context.Context, scope models.Scope) ([]Instance, err
 
 // Get returns a single instance view.
 func (s *Service) Get(ctx context.Context, name string) (*Instance, error) {
-	full, err := s.app.Incus.InstanceFull(name)
-	if err != nil {
-		if incus.IsNotFound(err) {
+	var (
+		wg         sync.WaitGroup
+		full       *incusapi.InstanceFull
+		incusErr   error
+		metaMap    = map[string]models.InstanceMeta{}
+		domains    []models.Domain
+		domainsErr error
+		dedicated  []models.DedicatedIP
+		samples    = map[string]models.Metric{}
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		full, incusErr = s.app.Incus.InstanceFull(name)
+	}()
+	go func() {
+		defer wg.Done()
+		if meta, err := s.app.DB.GetInstanceMeta(name); err == nil {
+			metaMap[name] = *meta
+		}
+		domains, domainsErr = s.app.DB.ListDomainsForInstance(name)
+		if d, err := s.app.DB.ListDedicatedIPsForInstance(name); err != nil {
+			s.app.Log.Warn("could not read dedicated IPs", "instance", name, "err", err)
+		} else {
+			dedicated = d
+		}
+		if latest, err := s.app.DB.LatestMetric(name); err == nil && latest != nil {
+			samples[name] = *latest
+		}
+	}()
+	wg.Wait()
+
+	if incusErr != nil {
+		if incus.IsNotFound(incusErr) {
 			return nil, ErrNotFound
 		}
-		return nil, err
+		return nil, incusErr
+	}
+	if domainsErr != nil {
+		return nil, domainsErr
 	}
 
-	m := map[string]models.InstanceMeta{}
-	if meta, err := s.app.DB.GetInstanceMeta(name); err == nil {
-		m[name] = *meta
-	}
-
-	domains, err := s.app.DB.ListDomainsForInstance(name)
-	if err != nil {
-		return nil, err
-	}
-
-	dedicated, err := s.app.DB.ListDedicatedIPsForInstance(name)
-	if err != nil {
-		s.app.Log.Warn("could not read dedicated IPs", "instance", name, "err", err)
-	}
-
-	samples, err := s.app.DB.LatestMetricsMap()
-	if err != nil {
-		samples = map[string]models.Metric{}
-	}
-
-	view := s.merge(full, m, map[string][]models.Domain{name: domains}, map[string][]models.DedicatedIP{name: dedicated}, samples)
+	view := s.merge(full, metaMap, map[string][]models.Domain{name: domains}, map[string][]models.DedicatedIP{name: dedicated}, samples)
 	return &view, nil
 }
 
@@ -338,11 +377,9 @@ func ValidateName(name string) error {
 
 // sortInstances orders instances by name so the UI is stable between requests.
 func sortInstances(list []Instance) {
-	for i := 1; i < len(list); i++ {
-		for j := i; j > 0 && strings.ToLower(list[j].Name) < strings.ToLower(list[j-1].Name); j-- {
-			list[j], list[j-1] = list[j-1], list[j]
-		}
-	}
+	slices.SortFunc(list, func(a, b Instance) int {
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
 }
 
 // CountByStatus returns how many instances are running.

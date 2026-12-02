@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -125,6 +126,22 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	dests, _ := s.App.DB.ListBackupDestinationsScoped(scope)
 	snaps, _ := s.App.DB.ListAllResticSnapshotsScoped(scope)
 
+	// Job status is persisted in SQLite, so it survives navigation and
+	// restarts. Show both active and recently finished backup jobs here: a
+	// failed off-site backup never creates a snapshot row, so without this the
+	// Backups page looks empty even though a job ran.
+	backupJobs, err := s.App.DB.ListBackupJobsScoped(scope, 25)
+	if err != nil {
+		s.log.Warn("could not list backup jobs", "err", err)
+	}
+	jobsActive := false
+	for _, job := range backupJobs {
+		if job.Status == "queued" || job.Status == "running" {
+			jobsActive = true
+			break
+		}
+	}
+
 	var total int64
 	for _, b := range list {
 		total += b.SizeBytes
@@ -138,11 +155,73 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 		Backups:            list,
 		ResticDestinations: dests,
 		ResticSnapshots:    snaps,
+		BackupJobs:         backupJobs,
+		BackupJobsActive:   jobsActive,
 		S3Enabled:          s.Backups.S3Configured(),
 		S3Bucket:           s.Backups.S3Bucket(),
 		TotalBytes:         total,
 	}
 	s.render(w, r, "backups", http.StatusOK, data)
+}
+
+// handleBackupJobs re-renders the job card for HTMX polling. The card polls
+// itself quickly while work is in flight and slowly once everything settles,
+// so progress updates live but an idle page does not spam requests.
+func (s *Server) handleBackupJobs(w http.ResponseWriter, r *http.Request) {
+	jobs, err := s.App.DB.ListBackupJobsScoped(scopeFrom(r), 25)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	active := false
+	for _, job := range jobs {
+		if job.Status == "queued" || job.Status == "running" {
+			active = true
+			break
+		}
+	}
+	if err := s.Renderer.RenderPartial(w, "backups", "backup_jobs", backupJobsData{
+		BackupJobs:       jobs,
+		BackupJobsActive: active,
+		CSRF:             csrfFrom(r),
+		User:             userFrom(r),
+	}); err != nil {
+		s.log.Error("render backup jobs", "err", err)
+	}
+}
+
+// handleBackupJobsClear drops finished backup-job records from the page. Active
+// jobs stay untouched so the worker can still report their result.
+func (s *Server) handleBackupJobsClear(w http.ResponseWriter, r *http.Request) {
+	username := usernameOf(userFrom(r))
+	if werr := checkWriteAccess(r); werr != nil {
+		s.finish(w, r, "/backups", werr, "")
+		return
+	}
+	n, err := s.App.DB.DeleteFinishedBackupJobsScoped(scopeFrom(r))
+	s.App.Activity.Record(username, "Clear backup jobs", "", strconv.FormatInt(n, 10), err)
+	msg := fmt.Sprintf("Cleared %d finished backup job(s).", n)
+	s.finish(w, r, "/backups", err, msg)
+}
+
+// handleBackupJobDelete removes a single finished job record.
+func (s *Server) handleBackupJobDelete(w http.ResponseWriter, r *http.Request) {
+	username := usernameOf(userFrom(r))
+	id := r.PathValue("jobid")
+	if !pathJobID.MatchString(id) {
+		s.finish(w, r, "/backups", errors.New("invalid job id"), "")
+		return
+	}
+	if werr := checkWriteAccess(r); werr != nil {
+		s.finish(w, r, "/backups", werr, "")
+		return
+	}
+	n, err := s.App.DB.DeleteJobScoped(scopeFrom(r), id)
+	if err == nil && n == 0 {
+		err = errors.New("job not found or still running")
+	}
+	s.App.Activity.Record(username, "Delete backup job", id, "", err)
+	s.finish(w, r, "/backups", err, "Backup job removed.")
 }
 
 func (s *Server) destinationAllowed(r *http.Request, id int64) (*models.BackupDestination, error) {

@@ -51,11 +51,12 @@ var (
 
 func (s *Server) poolDrivers() map[string]string {
 	poolDriverMu.Lock()
-	defer poolDriverMu.Unlock()
-
 	if poolDriverCache != nil && time.Now().Before(poolDriverExpiry) {
-		return poolDriverCache
+		cached := poolDriverCache
+		poolDriverMu.Unlock()
+		return cached
 	}
+	poolDriverMu.Unlock()
 
 	out := map[string]string{}
 	if pools, err := s.Instances.StoragePools(); err == nil {
@@ -64,8 +65,10 @@ func (s *Server) poolDrivers() map[string]string {
 		}
 	}
 
+	poolDriverMu.Lock()
 	poolDriverCache = out
 	poolDriverExpiry = time.Now().Add(time.Minute)
+	poolDriverMu.Unlock()
 	return out
 }
 

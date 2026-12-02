@@ -222,15 +222,15 @@ func (m *Manager) reload(ctx context.Context, rendered string) error {
 		return m.reloadViaAPI(ctx, rendered)
 	}
 
-	cmdline := m.cfg.CaddyReloadCmd
-	if cmdline == "" {
+	var parts []string
+	if cmdline := strings.TrimSpace(m.cfg.CaddyReloadCmd); cmdline != "" {
+		parts = strings.Fields(cmdline)
+	} else {
 		if m.cfg.CaddyConfigPath == "" {
 			return nil
 		}
-		cmdline = "caddy reload --config " + shellQuote(m.cfg.CaddyConfigPath) + " --adapter caddyfile"
+		parts = []string{"caddy", "reload", "--config", m.cfg.CaddyConfigPath, "--adapter", "caddyfile"}
 	}
-
-	parts := strings.Fields(cmdline)
 	if len(parts) == 0 {
 		return nil
 	}
@@ -332,6 +332,4 @@ func consoleUpstream(addr string) string {
 	return addr
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+

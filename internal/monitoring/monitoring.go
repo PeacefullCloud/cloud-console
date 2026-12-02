@@ -42,12 +42,23 @@ func WindowFor(key string) time.Duration {
 	return WindowHour
 }
 
+const (
+	hostCPUCacheTTL   = 5 * time.Minute
+	hostStatsCacheTTL = 5 * time.Second
+)
+
 // Service samples metrics and serves chart data.
 type Service struct {
 	app *core.App
 
 	mu   sync.Mutex
 	last map[string]cpuSample
+
+	hostMu          sync.Mutex
+	cachedCPUs      int
+	cachedCPUsUntil time.Time
+	cachedHost      *Host
+	cachedHostUntil time.Time
 }
 
 type cpuSample struct {
@@ -97,9 +108,14 @@ func (s *Service) SampleAll(ctx context.Context) error {
 		return err
 	}
 
+	// Hoist hostCPUs once per round if any instance lacks an explicit CPU limit.
+	hostCPUs := -1
 	batch := make([]models.Metric, 0, len(fulls))
 	for i := range fulls {
-		if m := s.measure(&fulls[i]); m != nil {
+		if fulls[i].State != nil && incus.InstanceCPU(fulls[i].Instance) <= 0 && hostCPUs < 0 {
+			hostCPUs = s.hostCPUs()
+		}
+		if m := s.measureWithHostCPUs(&fulls[i], hostCPUs); m != nil {
 			batch = append(batch, *m)
 		}
 	}
@@ -126,6 +142,10 @@ func (s *Service) sample(_ context.Context, full *incusapi.InstanceFull) error {
 // measure turns an instance's live state into a sample, or nil when the
 // instance is not running. It keeps the CPU baseline between calls.
 func (s *Service) measure(full *incusapi.InstanceFull) *models.Metric {
+	return s.measureWithHostCPUs(full, -1)
+}
+
+func (s *Service) measureWithHostCPUs(full *incusapi.InstanceFull, hostCPUs int) *models.Metric {
 	state := full.State
 	if state == nil {
 		return nil
@@ -137,7 +157,11 @@ func (s *Service) measure(full *incusapi.InstanceFull) *models.Metric {
 	// CPU usage is cumulative nanoseconds; a percentage needs a delta.
 	cpus := incus.InstanceCPU(inst)
 	if cpus <= 0 {
-		cpus = s.hostCPUs()
+		if hostCPUs >= 0 {
+			cpus = hostCPUs
+		} else {
+			cpus = s.hostCPUs()
+		}
 	}
 	if cpus <= 0 {
 		cpus = 1
@@ -255,11 +279,27 @@ func (s *Service) hostCPUs() int {
 	if s.app.Incus == nil {
 		return 0
 	}
+	now := time.Now()
+	s.hostMu.Lock()
+	if s.cachedCPUs > 0 && now.Before(s.cachedCPUsUntil) {
+		n := s.cachedCPUs
+		s.hostMu.Unlock()
+		return n
+	}
+	s.hostMu.Unlock()
+
 	res, err := s.app.Incus.ServerResources()
 	if err != nil || res == nil {
 		return 0
 	}
-	return int(res.CPU.Total)
+	n := int(res.CPU.Total)
+	if n > 0 {
+		s.hostMu.Lock()
+		s.cachedCPUs = n
+		s.cachedCPUsUntil = time.Now().Add(hostCPUCacheTTL)
+		s.hostMu.Unlock()
+	}
+	return n
 }
 
 // --- charts ---------------------------------------------------------------
@@ -417,48 +457,107 @@ func (h Host) UsagePercent() float64 {
 	return float64(h.MemoryUsed) / float64(h.MemoryTotal) * 100
 }
 
-// HostStats reads server capacity from Incus.
-func (s *Service) HostStats() (*Host, error) {
-	host := &Host{}
+func cloneHost(h *Host) *Host {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	if len(h.Pools) > 0 {
+		cp.Pools = append([]Pool(nil), h.Pools...)
+	}
+	return &cp
+}
 
-	if server, err := s.app.Incus.Server(); err == nil && server != nil {
+// HostStats reads server capacity from Incus, caching for a few seconds and
+// querying independent Incus endpoints in parallel.
+func (s *Service) HostStats() (*Host, error) {
+	now := time.Now()
+	s.hostMu.Lock()
+	if s.cachedHost != nil && now.Before(s.cachedHostUntil) {
+		out := cloneHost(s.cachedHost)
+		s.hostMu.Unlock()
+		return out, nil
+	}
+	s.hostMu.Unlock()
+
+	var (
+		wg        sync.WaitGroup
+		server    *incusapi.Server
+		res       *incusapi.Resources
+		resErr    error
+		pools     []incusapi.StoragePool
+		poolsErr  error
+	)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		if srv, err := s.app.Incus.Server(); err == nil {
+			server = srv
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		res, resErr = s.app.Incus.ServerResources()
+	}()
+	go func() {
+		defer wg.Done()
+		pools, poolsErr = s.app.Incus.StoragePools()
+	}()
+	wg.Wait()
+
+	if resErr != nil {
+		return nil, resErr
+	}
+
+	host := &Host{
+		CPUTotal:    int(res.CPU.Total),
+		MemoryTotal: int64(res.Memory.Total),
+		MemoryUsed:  int64(res.Memory.Used),
+	}
+	if server != nil {
 		host.ServerName = server.Environment.ServerName
 		host.Version = server.Environment.ServerVersion
 		host.Driver = server.Environment.Driver
 	}
 
-	res, err := s.app.Incus.ServerResources()
-	if err != nil {
-		return nil, err
-	}
-
-	host.CPUTotal = int(res.CPU.Total)
-	host.MemoryTotal = int64(res.Memory.Total)
-	host.MemoryUsed = int64(res.Memory.Used)
-
-	pools, err := s.app.Incus.StoragePools()
-	if err != nil {
-		s.app.Log.Warn("could not list storage pools", "err", err)
-		return host, nil
-	}
-
-	for _, p := range pools {
-		entry := Pool{Name: p.Name, Driver: p.Driver}
-
-		if usage, err := s.app.Incus.StoragePoolResources(p.Name); err == nil {
-			entry.Used = int64(usage.Space.Used)
-			entry.Total = int64(usage.Space.Total)
+	if poolsErr != nil {
+		s.app.Log.Warn("could not list storage pools", "err", poolsErr)
+	} else if len(pools) > 0 {
+		entries := make([]Pool, len(pools))
+		const maxConcurrent = 8
+		sem := make(chan struct{}, maxConcurrent)
+		var pwg sync.WaitGroup
+		for i, p := range pools {
+			pwg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, sp incusapi.StoragePool) {
+				defer pwg.Done()
+				defer func() { <-sem }()
+				entry := Pool{Name: sp.Name, Driver: sp.Driver}
+				if usage, err := s.app.Incus.StoragePoolResources(sp.Name); err == nil {
+					entry.Used = int64(usage.Space.Used)
+					entry.Total = int64(usage.Space.Total)
+				}
+				entries[idx] = entry
+			}(i, p)
 		}
-		host.Pools = append(host.Pools, entry)
+		pwg.Wait()
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+		host.Pools = entries
+		host.StorageName = entries[0].Name
+		host.StorageUsed = entries[0].Used
+		host.StorageTotal = entries[0].Total
 	}
 
-	sort.Slice(host.Pools, func(i, j int) bool { return host.Pools[i].Name < host.Pools[j].Name })
-
-	if len(host.Pools) > 0 {
-		host.StorageName = host.Pools[0].Name
-		host.StorageUsed = host.Pools[0].Used
-		host.StorageTotal = host.Pools[0].Total
+	s.hostMu.Lock()
+	s.cachedHost = cloneHost(host)
+	s.cachedHostUntil = time.Now().Add(hostStatsCacheTTL)
+	if host.CPUTotal > 0 {
+		s.cachedCPUs = host.CPUTotal
+		s.cachedCPUsUntil = time.Now().Add(hostCPUCacheTTL)
 	}
+	s.hostMu.Unlock()
 
 	return host, nil
 }

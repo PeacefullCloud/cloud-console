@@ -1014,7 +1014,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, sta
 	if err := s.Renderer.Render(w, status, page, data); err != nil {
 		s.log.Error("render failed", "page", page, "err", err)
 		if status == http.StatusOK {
-			http.Error(w, "template error: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "internal error", http.StatusInternalServerError)
 		}
 	}
 }

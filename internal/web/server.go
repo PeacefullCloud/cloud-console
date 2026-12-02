@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	sessionCookie = "console_session"
-	csrfCookie    = "console_csrf"
-	flashCookie   = "console_flash"
-	sessionTTL    = 14 * 24 * time.Hour
+	sessionCookie       = "console_session"
+	csrfCookie          = "console_csrf"
+	flashCookie         = "console_flash"
+	sessionTTL          = 14 * 24 * time.Hour
+	maxRequestBodyBytes = 2 << 20 // 2 MiB cap for HTTP form/request bodies
 )
 
 // Deps is everything the HTTP layer needs, wired once in main.
@@ -78,13 +79,25 @@ type Server struct {
 	// Closing one on logout mirrors closing the terminal itself.
 	sftpMu       sync.Mutex
 	sftpSessions map[string]*sftpSession
+
+	// Per-IP sliding window rate limiter for unauthenticated /auth/sso/start.
+	ssoStartMu   sync.Mutex
+	ssoStartHits map[string][]time.Time
 }
 
 // New builds the server and registers every route.
 func New(deps Deps) *Server {
-	s := &Server{Deps: deps, log: deps.App.Log, mux: http.NewServeMux(), jobFeeds: map[string]*feed{}, sftpSessions: map[string]*sftpSession{}}
+	s := &Server{
+		Deps:         deps,
+		log:          deps.App.Log,
+		mux:          http.NewServeMux(),
+		jobFeeds:     map[string]*feed{},
+		sftpSessions: map[string]*sftpSession{},
+		ssoStartHits: map[string][]time.Time{},
+	}
 	s.streamCtx, s.stopStreams = context.WithCancel(context.Background())
 	s.consoleCtx, s.stopConsoles = context.WithCancel(context.Background())
+	go s.reapIdleSFTP()
 	s.routes()
 	return s
 }
@@ -125,7 +138,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	// Everything else goes through the full middleware chain.
 	mux.Handle("/", s.mux)
 
-	return s.withSecurityHeaders(s.withLogging(s.withCSRF(s.withAuth(mux))))
+	return s.withSecurityHeaders(s.withLogging(s.withMaxBody(s.withAuth(s.withCSRF(mux)))))
 }
 
 func (s *Server) routes() {
@@ -194,6 +207,9 @@ func (s *Server) routes() {
 
 	m.HandleFunc("GET /snapshots", s.handleSnapshots)
 	m.HandleFunc("GET /backups", s.handleBackups)
+	m.HandleFunc("GET /backups/jobs", s.handleBackupJobs)
+	m.HandleFunc("POST /backups/jobs/clear", s.handleBackupJobsClear)
+	m.HandleFunc("POST /backups/jobs/{jobid}/delete", s.handleBackupJobDelete)
 	m.HandleFunc("POST /backups/destinations", s.handleBackupDestinationCreate)
 	m.HandleFunc("POST /backups/destinations/{id}/delete", s.handleBackupDestinationDelete)
 	m.HandleFunc("POST /backups/destinations/{id}/check", s.handleBackupDestinationCheck)
@@ -240,6 +256,17 @@ func (s *Server) routes() {
 }
 
 // --- middleware -----------------------------------------------------------
+
+// withMaxBody caps request bodies on non-safe methods before any middleware or
+// handler reads them, preventing unbounded memory allocation from large forms.
+func (s *Server) withMaxBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // withLogging records every request, skipping noisy static asset hits.
 func (s *Server) withLogging(next http.Handler) http.Handler {
@@ -367,6 +394,17 @@ func (s *Server) withCSRF(next http.Handler) http.Handler {
 		}
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			var parseErr error
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+				parseErr = r.ParseMultipartForm(1 << 20)
+			} else {
+				parseErr = r.ParseForm()
+			}
+			var maxErr *http.MaxBytesError
+			if errors.As(parseErr, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			supplied := r.FormValue("csrf_token")
 			if supplied == "" {
 				supplied = r.Header.Get("X-CSRF-Token")

@@ -8,7 +8,9 @@ package snapshots
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	incusapi "github.com/lxc/incus/v6/shared/api"
@@ -68,12 +70,18 @@ func (s *Service) List(instanceName string) ([]Snapshot, error) {
 	}
 
 	// Newest first keeps "restore the last good one" a single click.
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].CreatedAt.After(out[j-1].CreatedAt); j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
+	slices.SortFunc(out, compareSnapshotNewest)
 	return out, nil
+}
+
+func compareSnapshotNewest(a, b Snapshot) int {
+	if a.CreatedAt.After(b.CreatedAt) {
+		return -1
+	}
+	if a.CreatedAt.Before(b.CreatedAt) {
+		return 1
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 // All returns the snapshots the scope may see.
@@ -88,28 +96,41 @@ func (s *Service) All(scope models.Scope) ([]Snapshot, error) {
 		byInstance[m.InstanceName] = append(byInstance[m.InstanceName], m)
 	}
 
-	var out []Snapshot
+	const maxConcurrent = 8
+	sem := make(chan struct{}, maxConcurrent)
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		out []Snapshot
+	)
 	for name, list := range byInstance {
-		raw, err := s.app.Incus.Snapshots(name)
-		if err != nil {
-			// Instance may have been removed outside the console.
-			continue
-		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(instName string, instMeta []models.SnapshotMeta) {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-		index := map[string]models.SnapshotMeta{}
-		for _, m := range list {
-			index[m.Name] = m
-		}
-		for _, snap := range raw {
-			out = append(out, merge(snap, name, index))
-		}
+			raw, err := s.app.Incus.Snapshots(instName)
+			if err != nil {
+				// Instance may have been removed outside the console.
+				return
+			}
+			index := make(map[string]models.SnapshotMeta, len(instMeta))
+			for _, m := range instMeta {
+				index[m.Name] = m
+			}
+			local := make([]Snapshot, 0, len(raw))
+			for _, snap := range raw {
+				local = append(local, merge(snap, instName, index))
+			}
+			mu.Lock()
+			out = append(out, local...)
+			mu.Unlock()
+		}(name, list)
 	}
+	wg.Wait()
 
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].CreatedAt.After(out[j-1].CreatedAt); j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
+	slices.SortFunc(out, compareSnapshotNewest)
 	return out, nil
 }
 

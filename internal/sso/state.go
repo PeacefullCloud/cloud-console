@@ -8,7 +8,10 @@ import (
 )
 
 // loginStateTTL bounds an SSO attempt: the provider must call back quickly.
-const loginStateTTL = 10 * time.Minute
+const (
+	loginStateTTL  = 10 * time.Minute
+	maxLoginStates = 4096
+)
 
 // loginState is a pending SSO login: the state token the callback must echo,
 // the nonce the ID token must repeat, and the PKCE verifier for the exchange.
@@ -59,6 +62,20 @@ func (s *stateStore) save(providerID int64, next, nonce, verifier string, linkUs
 		if now.After(item.expires) {
 			delete(s.items, key)
 		}
+	}
+	for len(s.items) >= maxLoginStates {
+		var oldestKey string
+		var oldestExp time.Time
+		for key, item := range s.items {
+			if oldestKey == "" || item.expires.Before(oldestExp) {
+				oldestKey = key
+				oldestExp = item.expires
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.items, oldestKey)
 	}
 	s.items[state] = loginState{
 		providerID: providerID,

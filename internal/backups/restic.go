@@ -12,9 +12,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	incusapi "github.com/lxc/incus/v6/shared/api"
@@ -28,7 +31,16 @@ const (
 	resticExitNoRepo  = 10
 	resticExitLocked  = 11
 	resticExitBadPass = 12
+
+	// verifyRepoProbe is the repository path used to check a destination that
+	// has no snapshots yet. Repositories are per-instance, so there is nothing
+	// real to check until the first backup creates one.
+	verifyRepoProbe = "__verify__"
 )
+
+// errResticNoRepo lets callers distinguish "we reached the storage but the
+// repository is empty" from a connectivity or authentication failure.
+var errResticNoRepo = errors.New("restic repository is not initialized")
 
 type resticBackupPayload struct {
 	DestinationID int64  `json:"destination_id"`
@@ -51,9 +63,49 @@ type resticMaintenancePayload struct {
 
 // RepoURLForInstance returns the per-instance repository prefix under a
 // destination so prune locks on one VM never block backups on another.
+//
+// Restic is stricter about SFTP locations than our destination validator: the
+// `sftp:user@host/path` form is accepted here but rejected by restic with
+// "invalid format, hostname or path not found", and `sftp:user@host:23/path`
+// silently treats "23" as part of the path instead of the port. Normalise SFTP
+// destinations to restic's URL syntax before handing them over.
 func RepoURLForInstance(dest *models.BackupDestination, instanceName string) string {
+	if dest.Kind == "sftp" {
+		if repo, err := resticSFTPRepo(dest.RepoURL, instanceName); err == nil {
+			return repo
+		}
+	}
 	base := strings.TrimRight(strings.TrimSpace(dest.RepoURL), "/")
 	return base + "/" + instanceName
+}
+
+// resticSFTPRepo builds an SFTP repository URL in the form restic understands:
+// sftp://user@host[:port]/path. A leading double slash keeps absolute remote
+// paths absolute (restic strips the first slash from the URL path).
+func resticSFTPRepo(repoURL, instanceName string) (string, error) {
+	user, host, port, repoPath, absolute, err := parseSFTPRepoParts(repoURL)
+	if err != nil {
+		return "", err
+	}
+	if !safeSegment(instanceName) && instanceName != verifyRepoProbe {
+		return "", ErrInvalidName
+	}
+	base := strings.Trim(repoPath, "/")
+	if instanceName != "" {
+		base = path.Join(base, instanceName)
+	}
+	if base == "" || base == "." {
+		return "", errors.New("SFTP repository path is empty")
+	}
+	target := "/" + base
+	if absolute {
+		target = "/" + target
+	}
+	authority := user + "@" + host
+	if port != "" {
+		authority += ":" + port
+	}
+	return "sftp://" + authority + target, nil
 }
 
 func (s *Service) resticExecutable() string {
@@ -92,36 +144,106 @@ func (s *Service) buildResticEnv(dest *models.BackupDestination, instanceName st
 	return env
 }
 
+// lookupIPAddr resolves hostnames for SSRF validation and can be overridden in
+// tests.
+var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+var cgnatNet = &net.IPNet{
+	IP:   net.IPv4(100, 64, 0, 0),
+	Mask: net.CIDRMask(10, 32),
+}
+
+func checkIPAllowed(ip net.IP, kind string, isAdmin bool) error {
+	if ip == nil {
+		return fmt.Errorf("%s repository IP address is invalid", kind)
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || cgnatNet.Contains(ip) {
+		return fmt.Errorf("%s repository IP address is not allowed", kind)
+	}
+	if !isAdmin && ip.IsPrivate() {
+		return fmt.Errorf("private %s endpoint addresses require administrator privileges", kind)
+	}
+	return nil
+}
+
+// validateRemoteHost enforces SSRF restrictions on both literal IPs and DNS
+// hostnames. When DNS resolves, every returned IP is checked and the first
+// validated IP is returned so callers (such as SFTP) can pin it against DNS
+// rebinding.
+func validateRemoteHost(ctx context.Context, host, kind string, isAdmin bool) (string, error) {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if h == "" {
+		return "", fmt.Errorf("%s repository host is required", kind)
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		h == "metadata.google.internal" || h == "metadata" ||
+		h == "ip6-localhost" || h == "ip6-loopback" {
+		return "", fmt.Errorf("%s repository host is not allowed", kind)
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if err := checkIPAllowed(ip, kind, isAdmin); err != nil {
+			return "", err
+		}
+		return ip.String(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := lookupIPAddr(lookupCtx, h)
+	if err != nil || len(addrs) == 0 {
+		return "", nil
+	}
+	for _, a := range addrs {
+		if err := checkIPAllowed(a.IP, kind, isAdmin); err != nil {
+			return "", err
+		}
+	}
+	return addrs[0].IP.String(), nil
+}
+
 // ValidateDestination checks a Restic backup destination for injection, path
 // traversal, and SSRF before it is saved or executed.
 func ValidateDestination(dest *models.BackupDestination, isAdmin bool) error {
+	_, err := validateDestinationContext(context.Background(), dest, isAdmin)
+	return err
+}
+
+func validateDestinationContext(ctx context.Context, dest *models.BackupDestination, isAdmin bool) (string, error) {
 	if dest == nil {
-		return errors.New("destination is required")
+		return "", errors.New("destination is required")
 	}
 	if strings.TrimSpace(dest.Name) == "" {
-		return errors.New("destination name is required")
+		return "", errors.New("destination name is required")
 	}
 	if strings.ContainsAny(dest.RepoURL, "\x00\r\n") {
-		return errors.New("invalid characters in repository URL")
+		return "", errors.New("invalid characters in repository URL")
 	}
 	switch dest.Kind {
 	case "sftp":
-		if _, _, err := parseSFTPRepo(dest.RepoURL); err != nil {
-			return err
+		_, host, _, _, _, err := parseSFTPRepoParts(dest.RepoURL)
+		if err != nil {
+			return "", err
 		}
 		if strings.ContainsAny(dest.SSHKnownHosts, "\x00\r") {
-			return errors.New("invalid characters in SSH known_hosts")
+			return "", errors.New("invalid characters in SSH known_hosts")
 		}
-		return nil
+		return validateRemoteHost(ctx, host, "SFTP", isAdmin)
 	case "s3":
-		return validateS3Repo(dest.RepoURL, isAdmin)
+		return validateS3Repo(ctx, dest.RepoURL, isAdmin)
 	case "local":
 		if !isAdmin {
-			return errors.New("only administrators may configure local host-filesystem backup destinations")
+			return "", errors.New("only administrators may configure local host-filesystem backup destinations")
 		}
-		return validateLocalRepo(dest.RepoURL)
+		return "", validateLocalRepo(dest.RepoURL)
 	default:
-		return errors.New("destination kind must be s3, sftp or local")
+		return "", errors.New("destination kind must be s3, sftp or local")
 	}
 }
 
@@ -142,14 +264,14 @@ func validateLocalRepo(repoURL string) error {
 	return nil
 }
 
-func validateS3Repo(repoURL string, isAdmin bool) error {
+func validateS3Repo(ctx context.Context, repoURL string, isAdmin bool) (string, error) {
 	raw := strings.TrimSpace(repoURL)
 	if !strings.HasPrefix(raw, "s3:") {
-		return errors.New("S3 repository URL must start with s3:")
+		return "", errors.New("S3 repository URL must start with s3:")
 	}
 	rest := strings.TrimPrefix(raw, "s3:")
 	if rest == "" {
-		return errors.New("S3 repository URL is missing endpoint and bucket")
+		return "", errors.New("S3 repository URL is missing endpoint and bucket")
 	}
 	parseTarget := rest
 	if !strings.HasPrefix(parseTarget, "http://") && !strings.HasPrefix(parseTarget, "https://") {
@@ -157,24 +279,12 @@ func validateS3Repo(repoURL string, isAdmin bool) error {
 	}
 	u, err := url.Parse(parseTarget)
 	if err != nil || u.Hostname() == "" {
-		return errors.New("invalid S3 repository URL")
+		return "", errors.New("invalid S3 repository URL")
 	}
 	if strings.Trim(u.Path, "/") == "" {
-		return errors.New("S3 repository URL must include a bucket name")
+		return "", errors.New("S3 repository URL must include a bucket name")
 	}
-	host := strings.ToLower(u.Hostname())
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "metadata.google.internal" || host == "metadata" {
-		return errors.New("S3 repository host is not allowed")
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return errors.New("S3 repository IP address is not allowed")
-		}
-		if !isAdmin && ip.IsPrivate() {
-			return errors.New("private S3 endpoint addresses require administrator privileges")
-		}
-	}
-	return nil
+	return validateRemoteHost(ctx, u.Hostname(), "S3", isAdmin)
 }
 
 func validSSHIdentifier(s string, allowDots bool) bool {
@@ -194,73 +304,100 @@ func validSSHIdentifier(s string, allowDots bool) bool {
 	return true
 }
 
-// parseSFTPRepo extracts user, host, port from a restic SFTP repository URL
+// parseSFTPRepo extracts user@host and port from a stored SFTP repository URL
 // (e.g., "sftp:user@host:23/path" or "sftp://user@host:22/path").
 func parseSFTPRepo(repoURL string) (userHost, port string, err error) {
-	raw := strings.TrimSpace(repoURL)
-	if strings.ContainsAny(raw, " \t\r\n'\"$`\\;&|<>\x00") {
-		return "", "", fmt.Errorf("invalid characters in SFTP repository URL")
+	user, host, port, _, _, err := parseSFTPRepoParts(repoURL)
+	if err != nil {
+		return "", "", err
 	}
-	var user, hostPart, repoPath string
+	return user + "@" + host, port, nil
+}
+
+// parseSFTPRepoParts splits a stored SFTP URL into the pieces restic needs.
+// Both the scp-like and URL forms are accepted on input; resticSFTPRepo turns
+// either into the URL form before invoking restic. The absolute flag records
+// whether the remote path starts at the filesystem root rather than the
+// account's home directory.
+func parseSFTPRepoParts(repoURL string) (user, host, port, repoPath string, absolute bool, err error) {
+	raw := strings.TrimSpace(repoURL)
+	fail := func(msg string) (string, string, string, string, bool, error) {
+		return "", "", "", "", false, fmt.Errorf("%s", msg)
+	}
+	if strings.ContainsAny(raw, " \t\r\n'\"$`\\;&|<>\x00") {
+		return fail("invalid characters in SFTP repository URL")
+	}
 	switch {
 	case strings.HasPrefix(raw, "sftp://"):
 		u, perr := url.Parse(raw)
 		if perr != nil || u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
-			return "", "", fmt.Errorf("invalid SFTP repository URL")
+			return fail("invalid SFTP repository URL")
 		}
 		user = u.User.Username()
-		hostPart = u.Hostname()
+		host = u.Hostname()
 		port = u.Port()
 		repoPath = u.Path
+		// restic uses a double slash for absolute paths in the URL form.
+		absolute = strings.HasPrefix(repoPath, "//")
 	case strings.HasPrefix(raw, "sftp:"):
 		rest := strings.TrimPrefix(raw, "sftp:")
-		// Split user@host[:port][:path|/path]
 		at := strings.IndexByte(rest, '@')
 		if at <= 0 {
-			return "", "", fmt.Errorf("SFTP repository URL must include user@host")
+			return fail("SFTP repository URL must include user@host")
 		}
 		user = rest[:at]
 		afterUser := rest[at+1:]
-		hostPart = afterUser
+
+		// A slash after host[:port] is the form the console used to accept
+		// (sftp:user@host:23/path). It is always relative to the home dir.
+		// A colon without a slash is restic's scp-like host:path form; in
+		// that form a leading slash means an absolute remote path.
 		if slash := strings.IndexByte(afterUser, '/'); slash >= 0 {
-			hostPart = afterUser[:slash]
+			host = afterUser[:slash]
 			repoPath = afterUser[slash:]
-		}
-		if colon := strings.IndexByte(hostPart, ':'); colon >= 0 {
-			tail := hostPart[colon+1:]
-			hostPart = hostPart[:colon]
-			if _, perr := strconv.Atoi(tail); perr == nil {
-				port = tail
-			} else if repoPath == "" {
-				repoPath = tail
-			} else {
-				port = tail
+			if colon := strings.LastIndexByte(host, ':'); colon >= 0 {
+				tail := host[colon+1:]
+				// host: followed directly by the path means an absolute path,
+				// not a port (restic's scp-like syntax).
+				absolute = tail == ""
+				if tail != "" {
+					if _, perr := strconv.Atoi(tail); perr != nil {
+						return fail("invalid SFTP port " + strconv.Quote(tail))
+					}
+					port = tail
+				}
+				host = host[:colon]
 			}
+		} else if colon := strings.IndexByte(afterUser, ':'); colon >= 0 {
+			host = afterUser[:colon]
+			repoPath = afterUser[colon+1:]
+			absolute = strings.HasPrefix(repoPath, "/")
+		} else {
+			host = afterUser
 		}
-		if hostPart == "" {
-			return "", "", fmt.Errorf("SFTP repository URL is missing host")
+		if host == "" {
+			return fail("SFTP repository URL is missing host")
 		}
 	default:
-		return "", "", fmt.Errorf("not an SFTP repository URL")
+		return fail("not an SFTP repository URL")
 	}
 
 	if !validSSHIdentifier(user, true) {
-		return "", "", fmt.Errorf("invalid SFTP username")
+		return fail("invalid SFTP username")
 	}
-	if strings.HasPrefix(hostPart, "-") || (!validSSHIdentifier(hostPart, true) && net.ParseIP(hostPart) == nil) {
-		return "", "", fmt.Errorf("invalid SFTP host")
+	if strings.HasPrefix(host, "-") || (!validSSHIdentifier(host, true) && net.ParseIP(host) == nil) {
+		return fail("invalid SFTP host")
 	}
 	if strings.Trim(repoPath, "/") == "" {
-		return "", "", fmt.Errorf("SFTP repository URL must include a path")
+		return fail("SFTP repository URL must include a path")
 	}
-	userHost = user + "@" + hostPart
 	if port != "" {
 		p, perr := strconv.Atoi(port)
 		if perr != nil || p < 1 || p > 65535 {
-			return "", "", fmt.Errorf("invalid SFTP port %q", port)
+			return fail(fmt.Sprintf("invalid SFTP port %q", port))
 		}
 	}
-	return userHost, port, nil
+	return user, host, port, repoPath, absolute, nil
 }
 
 // prepareSFTPOpts prepares the isolated SSH environment for a restic SFTP
@@ -273,17 +410,23 @@ func parseSFTPRepo(repoURL string) (userHost, port string, err error) {
 // 0600 file inside a PrivateTmp-style temporary directory that is removed as
 // soon as the restic command finishes.
 func prepareSFTPOpts(dest *models.BackupDestination) ([]string, []string, func(), error) {
+	opts, env, _, cleanup, err := prepareSFTPOptsPinned(dest, "")
+	return opts, env, cleanup, err
+}
+
+func prepareSFTPOptsPinned(dest *models.BackupDestination, pinnedIP string) ([]string, []string, string, func(), error) {
 	if dest.Kind != "sftp" {
-		return nil, nil, func() {}, nil
+		return nil, nil, "", func() {}, nil
 	}
-	userHost, port, err := parseSFTPRepo(dest.RepoURL)
+	user, host, port, _, _, err := parseSFTPRepoParts(dest.RepoURL)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, "", nil, err
 	}
+	userHost := user + "@" + host
 
 	tmpDir, err := os.MkdirTemp("", "cloud-console-restic-ssh-*")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, "", nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 
@@ -293,18 +436,21 @@ func prepareSFTPOpts(dest *models.BackupDestination) ([]string, []string, func()
 		passPath := filepath.Join(tmpDir, "password")
 		if err := os.WriteFile(passPath, []byte(password), 0o600); err != nil {
 			cleanup()
-			return nil, nil, nil, err
+			return nil, nil, "", nil, err
 		}
 		askPath := filepath.Join(tmpDir, "askpass.sh")
 		script := "#!/bin/sh\ncat " + strconv.Quote(passPath) + "\n"
 		if err := os.WriteFile(askPath, []byte(script), 0o700); err != nil {
 			cleanup()
-			return nil, nil, nil, err
+			return nil, nil, "", nil, err
 		}
 		args = []string{
 			"ssh",
 			"-o", "BatchMode=no",
-			"-o", "PreferredAuthentications=password,keyboard-interactive",
+			// Restic's -o flag is a comma-separated slice: any comma here
+			// would split sftp.command into two broken options and ssh
+			// would exit with a usage error.
+			"-o", "PreferredAuthentications=password",
 			"-o", "PubkeyAuthentication=no",
 			"-o", "NumberOfPasswordPrompts=1",
 		}
@@ -316,12 +462,12 @@ func prepareSFTPOpts(dest *models.BackupDestination) ([]string, []string, func()
 	} else {
 		if dest.SSHPrivateKey == "" {
 			cleanup()
-			return nil, nil, nil, errors.New("SFTP destination requires a password or an SSH private key")
+			return nil, nil, "", nil, errors.New("SFTP destination requires a password or an SSH private key")
 		}
 		keyPath := filepath.Join(tmpDir, "id_ed25519")
 		if err := os.WriteFile(keyPath, []byte(dest.SSHPrivateKey), 0o600); err != nil {
 			cleanup()
-			return nil, nil, nil, err
+			return nil, nil, "", nil, err
 		}
 		args = []string{
 			"ssh",
@@ -330,22 +476,32 @@ func prepareSFTPOpts(dest *models.BackupDestination) ([]string, []string, func()
 			"-o", "IdentitiesOnly=yes",
 		}
 	}
+	khPath := filepath.Join(tmpDir, "known_hosts")
 	if strings.TrimSpace(dest.SSHKnownHosts) != "" {
-		khPath := filepath.Join(tmpDir, "known_hosts")
 		if err := os.WriteFile(khPath, []byte(dest.SSHKnownHosts+"\n"), 0o600); err != nil {
 			cleanup()
-			return nil, nil, nil, err
+			return nil, nil, "", nil, err
 		}
 		args = append(args, "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+khPath)
 	} else {
-		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null")
+		// Pin the host key into a temporary file on first connection (TOFU)
+		// rather than discarding it to /dev/null; callers persist learned keys
+		// to the destination row after a successful connection.
+		if err := os.WriteFile(khPath, nil, 0o600); err != nil {
+			cleanup()
+			return nil, nil, "", nil, err
+		}
+		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+khPath)
+	}
+	if pinnedIP != "" && pinnedIP != host {
+		args = append(args, "-o", "Hostname="+pinnedIP, "-o", "HostKeyAlias="+host)
 	}
 	if port != "" {
 		args = append(args, "-p", port)
 	}
 	args = append(args, "--", userHost, "-s", "sftp")
 
-	return []string{"-o", "sftp.command=" + strings.Join(args, " ")}, extraEnv, cleanup, nil
+	return []string{"-o", "sftp.command=" + strings.Join(args, " ")}, extraEnv, khPath, cleanup, nil
 }
 
 func mapResticError(err error, stderr string) error {
@@ -360,7 +516,7 @@ func mapResticError(err error, stderr string) error {
 	detail := strings.TrimSpace(stderr)
 	switch code {
 	case resticExitNoRepo:
-		return fmt.Errorf("restic repository is not initialized")
+		return errResticNoRepo
 	case resticExitLocked:
 		return fmt.Errorf("restic repository is locked by another operation")
 	case resticExitBadPass:
@@ -377,31 +533,91 @@ func mapResticError(err error, stderr string) error {
 	return fmt.Errorf("restic failed: %w", err)
 }
 
+func (s *Service) destinationOwnerIsAdmin(dest *models.BackupDestination) bool {
+	if s.app == nil || s.app.DB == nil || dest == nil || dest.UserID <= 0 {
+		return false
+	}
+	u, err := s.app.DB.GetUser(dest.UserID)
+	if err != nil || u == nil {
+		return false
+	}
+	return u.Role == "admin"
+}
+
+func (s *Service) persistLearnedKnownHosts(dest *models.BackupDestination, khPath string) {
+	if dest == nil || dest.Kind != "sftp" || strings.TrimSpace(dest.SSHKnownHosts) != "" || khPath == "" {
+		return
+	}
+	data, err := os.ReadFile(khPath)
+	if err != nil {
+		return
+	}
+	learned := strings.TrimSpace(string(data))
+	if learned == "" {
+		return
+	}
+	dest.SSHKnownHosts = learned
+	if s.app != nil && s.app.DB != nil && dest.ID > 0 {
+		_ = s.app.DB.UpdateBackupDestinationKnownHosts(dest.ID, learned)
+	}
+}
+
+func prepareResticTransport(dest *models.BackupDestination, isAdmin bool, pinnedIP string) (extraArgs []string, extraEnv []string, khPath string, cleanup func(), err error) {
+	switch dest.Kind {
+	case "sftp":
+		return prepareSFTPOptsPinned(dest, pinnedIP)
+	case "s3":
+		proxyURL, proxyCleanup, pErr := startS3ValidatingProxy(isAdmin)
+		if pErr != nil {
+			return nil, nil, "", nil, pErr
+		}
+		env := []string{
+			"HTTP_PROXY=" + proxyURL,
+			"HTTPS_PROXY=" + proxyURL,
+			"http_proxy=" + proxyURL,
+			"https_proxy=" + proxyURL,
+			"NO_PROXY=",
+			"no_proxy=",
+		}
+		return nil, env, "", proxyCleanup, nil
+	default:
+		return nil, nil, "", func() {}, nil
+	}
+}
+
 func (s *Service) runRestic(ctx context.Context, dest *models.BackupDestination, instanceName string, args ...string) ([]byte, error) {
-	if err := ValidateDestination(dest, true); err != nil {
+	isAdmin := s.destinationOwnerIsAdmin(dest)
+	pinnedIP, err := validateDestinationContext(ctx, dest, isAdmin)
+	if err != nil {
 		return nil, err
 	}
 	cacheDir := s.resticCacheDir(dest.ID, instanceName)
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return nil, err
 	}
-	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
+	transportOpts, transportEnv, khPath, cleanup, err := prepareResticTransport(dest, isAdmin, pinnedIP)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 
-	fullArgs := append([]string{"--cache-dir", cacheDir}, sftpOpts...)
+	fullArgs := append([]string{"--cache-dir", cacheDir}, transportOpts...)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, s.resticExecutable(), fullArgs...)
-	cmd.Env = append(s.buildResticEnv(dest, instanceName), sftpEnv...)
+	cmd.Env = append(s.buildResticEnv(dest, instanceName), transportEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return stdout.Bytes(), mapResticError(err, stderr.String())
+		mapped := mapResticError(err, stderr.String())
+		if errors.Is(mapped, errResticNoRepo) {
+			// Repository is reachable over SSH even though uninitialized; pin host key.
+			s.persistLearnedKnownHosts(dest, khPath)
+		}
+		return stdout.Bytes(), mapped
 	}
+	s.persistLearnedKnownHosts(dest, khPath)
 	return stdout.Bytes(), nil
 }
 
@@ -410,7 +626,7 @@ func (s *Service) ensureResticRepoInit(ctx context.Context, dest *models.BackupD
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(err.Error(), "not initialized") {
+	if errors.Is(err, errResticNoRepo) || strings.Contains(err.Error(), "not initialized") {
 		if _, initErr := s.runRestic(ctx, dest, instanceName, "init"); initErr != nil {
 			return fmt.Errorf("init repository: %w", initErr)
 		}
@@ -482,6 +698,70 @@ func snapshotSourceInstance(snap *models.ResticSnapshot) string {
 	return snap.InstanceName
 }
 
+// checkRestoreQuota enforces host-wide and per-user instance quotas when a
+// Restic restore will create a brand-new instance (i.e. targetInstance does not
+// currently exist in Incus).
+func (s *Service) checkRestoreQuota(ctx context.Context, ownerID int64, targetInstance string) error {
+	if s.app == nil || s.app.Incus == nil {
+		return nil
+	}
+	if _, err := s.app.Incus.Instance(targetInstance); err == nil {
+		// Replacing an existing instance does not increase instance count.
+		return nil
+	}
+
+	if limit := s.app.Cfg.MaxInstances; limit > 0 {
+		existing, err := s.app.Incus.Instances(ctx)
+		if err != nil {
+			return fmt.Errorf("could not count existing instances: %w", err)
+		}
+		names := make(map[string]bool, len(existing))
+		for i := range existing {
+			names[existing[i].Name] = true
+		}
+		if activeJobs, err := s.app.DB.ListActiveJobs(); err == nil {
+			for _, j := range activeJobs {
+				if (j.Kind == "instance.create" || j.Kind == JobResticRestore) && j.Target != "" {
+					names[j.Target] = true
+				}
+			}
+		}
+		if !names[targetInstance] && len(names) >= limit {
+			return fmt.Errorf("%w: this console is limited to %d instances", ErrQuota, limit)
+		}
+	}
+
+	if ownerID > 0 && s.app.DB != nil {
+		user, err := s.app.DB.GetUser(ownerID)
+		if err != nil {
+			return fmt.Errorf("could not read the instance owner: %w", err)
+		}
+		if user.MaxInstances > 0 {
+			used, err := s.app.DB.CountInstanceSlotsByOwner(ownerID, "instance.create")
+			if err != nil {
+				return fmt.Errorf("could not count the owner's instances: %w", err)
+			}
+			// Also count any in-flight Restic restores for this owner whose
+			// target does not already have a console metadata row.
+			if activeJobs, err := s.app.DB.ListActiveJobs(); err == nil {
+				seen := map[string]bool{}
+				for _, j := range activeJobs {
+					if j.Kind == JobResticRestore && j.OwnerID == ownerID && j.Target != "" && !seen[j.Target] {
+						seen[j.Target] = true
+						if _, merr := s.app.DB.GetInstanceMeta(j.Target); merr != nil {
+							used++
+						}
+					}
+				}
+			}
+			if used >= user.MaxInstances {
+				return fmt.Errorf("%w: this account is limited to %d instances", ErrQuota, user.MaxInstances)
+			}
+		}
+	}
+	return nil
+}
+
 // EnqueueResticRestore schedules a streaming restore from Restic directly into
 // Incus.
 func (s *Service) EnqueueResticRestore(username string, snapshotRowID int64, targetInstance string) (*models.Job, error) {
@@ -508,9 +788,16 @@ func (s *Service) EnqueueResticRestore(username string, snapshotRowID int64, tar
 	if err != nil {
 		return nil, err
 	}
+
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+
 	ownerID := s.ownerOf(targetInstance)
 	if ownerID == 0 {
 		ownerID = dest.UserID
+	}
+	if err := s.checkRestoreQuota(context.Background(), ownerID, targetInstance); err != nil {
+		return nil, err
 	}
 	return s.app.Jobs.Enqueue(ownerID, username, JobResticRestore, targetInstance, string(payload))
 }
@@ -613,11 +900,16 @@ func (s *Service) handleResticBackup(ctx context.Context, job *models.Job) error
 		}
 	}()
 
+	isAdmin := s.destinationOwnerIsAdmin(dest)
+	pinnedIP, err := validateDestinationContext(ctx, dest, isAdmin)
+	if err != nil {
+		return err
+	}
 	cacheDir := s.resticCacheDir(dest.ID, p.Instance)
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return err
 	}
-	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
+	transportOpts, transportEnv, khPath, cleanup, err := prepareResticTransport(dest, isAdmin, pinnedIP)
 	if err != nil {
 		return err
 	}
@@ -626,11 +918,11 @@ func (s *Service) handleResticBackup(ctx context.Context, job *models.Job) error
 	resticCtx, cancelRestic := context.WithCancel(ctx)
 	defer cancelRestic()
 
-	args := append([]string{"--cache-dir", cacheDir}, sftpOpts...)
+	args := append([]string{"--cache-dir", cacheDir}, transportOpts...)
 	args = append(args, "backup", "--stdin", "--stdin-filename", p.Instance+".tar", "--json")
 
 	cmd := exec.CommandContext(resticCtx, s.resticExecutable(), args...)
-	cmd.Env = append(s.buildResticEnv(dest, p.Instance), sftpEnv...)
+	cmd.Env = append(s.buildResticEnv(dest, p.Instance), transportEnv...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdin = pr
@@ -687,6 +979,7 @@ func (s *Service) handleResticBackup(ctx context.Context, job *models.Job) error
 	if waitErr != nil {
 		return mapResticError(waitErr, stderr.String())
 	}
+	s.persistLearnedKnownHosts(dest, khPath)
 	if summary.SnapshotID == "" {
 		return errors.New("restic finished without reporting a snapshot id")
 	}
@@ -715,22 +1008,46 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 	if err != nil {
 		return err
 	}
+	// Defense in depth: re-check quota before creating a non-existent instance.
+	ownerID := job.OwnerID
+	if ownerID == 0 {
+		ownerID = dest.UserID
+	}
+	if _, ierr := s.app.Incus.Instance(p.TargetInstance); ierr != nil {
+		if limit := s.app.Cfg.MaxInstances; limit > 0 {
+			if existing, err := s.app.Incus.Instances(ctx); err == nil && len(existing) >= limit {
+				return fmt.Errorf("%w: this console is limited to %d instances", ErrQuota, limit)
+			}
+		}
+		if ownerID > 0 {
+			if user, err := s.app.DB.GetUser(ownerID); err == nil && user.MaxInstances > 0 {
+				if owned, err := s.app.DB.CountInstancesByOwner(ownerID); err == nil && owned >= user.MaxInstances {
+					return fmt.Errorf("%w: this account is limited to %d instances", ErrQuota, user.MaxInstances)
+				}
+			}
+		}
+	}
 
+	isAdmin := s.destinationOwnerIsAdmin(dest)
+	pinnedIP, err := validateDestinationContext(ctx, dest, isAdmin)
+	if err != nil {
+		return err
+	}
 	cacheDir := s.resticCacheDir(dest.ID, p.SourceInstance)
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
 		return err
 	}
-	sftpOpts, sftpEnv, cleanup, err := prepareSFTPOpts(dest)
+	transportOpts, transportEnv, khPath, cleanup, err := prepareResticTransport(dest, isAdmin, pinnedIP)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	args := append([]string{"--cache-dir", cacheDir}, sftpOpts...)
+	args := append([]string{"--cache-dir", cacheDir}, transportOpts...)
 	args = append(args, "dump", p.SnapshotID, p.SourceInstance+".tar")
 
 	cmd := exec.CommandContext(ctx, s.resticExecutable(), args...)
-	cmd.Env = append(s.buildResticEnv(dest, p.SourceInstance), sftpEnv...)
+	cmd.Env = append(s.buildResticEnv(dest, p.SourceInstance), transportEnv...)
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -761,6 +1078,7 @@ func (s *Service) handleResticRestore(ctx context.Context, job *models.Job) erro
 	if dumpErr != nil {
 		return dumpErr
 	}
+	s.persistLearnedKnownHosts(dest, khPath)
 	if restoreErr != nil {
 		return restoreErr
 	}
@@ -810,41 +1128,71 @@ func (s *Service) handleResticPrune(ctx context.Context, job *models.Job) error 
 		return nil
 	}
 
-	for i, inst := range instances {
-		s.app.Jobs.Progress(job.ID, 10+(i*80)/len(instances), "Pruning "+inst)
-		args := []string{
-			"forget",
-			"--keep-last", strconv.Itoa(maxInt(dest.KeepLast, 1)),
-			"--keep-daily", strconv.Itoa(maxInt(dest.KeepDaily, 0)),
-			"--keep-weekly", strconv.Itoa(maxInt(dest.KeepWeekly, 0)),
-			"--prune",
-			"--json",
-		}
-		if _, err := s.runRestic(ctx, dest, inst, args...); err != nil {
-			return err
-		}
-		// Refresh remaining snapshots so SQLite stays in sync with the repo.
-		out, err := s.runRestic(ctx, dest, inst, "snapshots", "--json")
-		if err == nil {
-			var snaps []struct {
-				ID      string `json:"id"`
-				ShortID string `json:"short_id"`
+	const maxConcurrent = 3
+	sem := make(chan struct{}, maxConcurrent)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		doneCnt  atomic.Int32
+	)
+	total := len(instances)
+	for _, inst := range instances {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(instName string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if runCtx.Err() != nil {
+				return
 			}
-			if json.Unmarshal(out, &snaps) == nil {
-				keep := make(map[string]bool, len(snaps)*2)
-				for _, sn := range snaps {
-					if sn.ID != "" {
-						keep[sn.ID] = true
-					}
-					if sn.ShortID != "" {
-						keep[sn.ShortID] = true
-					}
+			destCopy := *dest
+			args := []string{
+				"forget",
+				"--keep-last", strconv.Itoa(maxInt(destCopy.KeepLast, 1)),
+				"--keep-daily", strconv.Itoa(maxInt(destCopy.KeepDaily, 0)),
+				"--keep-weekly", strconv.Itoa(maxInt(destCopy.KeepWeekly, 0)),
+				"--prune",
+				"--json",
+			}
+			if _, err := s.runRestic(runCtx, &destCopy, instName, args...); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
 				}
-				_ = s.app.DB.SyncResticSnapshots(dest.ID, inst, keep)
+				errMu.Unlock()
+				return
 			}
-		}
+			// Refresh remaining snapshots so SQLite stays in sync with the repo.
+			out, err := s.runRestic(runCtx, &destCopy, instName, "snapshots", "--json")
+			if err == nil {
+				var snaps []struct {
+					ID      string `json:"id"`
+					ShortID string `json:"short_id"`
+				}
+				if json.Unmarshal(out, &snaps) == nil {
+					keep := make(map[string]bool, len(snaps)*2)
+					for _, sn := range snaps {
+						if sn.ID != "" {
+							keep[sn.ID] = true
+						}
+						if sn.ShortID != "" {
+							keep[sn.ShortID] = true
+						}
+					}
+					_ = s.app.DB.SyncResticSnapshots(destCopy.ID, instName, keep)
+				}
+			}
+			n := int(doneCnt.Add(1))
+			s.app.Jobs.Progress(job.ID, 10+(n*80)/total, fmt.Sprintf("Pruned %s (%d/%d)", instName, n, total))
+		}(inst)
 	}
-	return nil
+	wg.Wait()
+	return firstErr
 }
 
 func (s *Service) handleResticCheck(ctx context.Context, job *models.Job) error {
@@ -861,15 +1209,64 @@ func (s *Service) handleResticCheck(ctx context.Context, job *models.Job) error 
 		return err
 	}
 	if len(instances) == 0 {
-		_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "ok (no snapshots yet)", time.Now())
-		return nil
-	}
-	for i, inst := range instances {
-		s.app.Jobs.Progress(job.ID, 10+(i*85)/len(instances), "Checking "+inst)
-		if _, err := s.runRestic(ctx, dest, inst, "check", "--read-data-subset=5%", "--json"); err != nil {
-			_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "failed: "+err.Error(), time.Now())
+		// There is nothing to read yet, but "Verify" must still prove the
+		// repository is reachable: a wrong password or an unreachable SFTP
+		// host used to be reported as "ok (no snapshots yet)" and the first
+		// real backup then failed with no visible result.
+		_, err := s.runRestic(ctx, dest, verifyRepoProbe, "cat", "config")
+		switch {
+		case err == nil:
+			_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "ok (empty repository)", time.Now())
+			return nil
+		case errors.Is(err, errResticNoRepo):
+			_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "ok (repository reachable, no snapshots yet)", time.Now())
+			return nil
+		default:
+			status := "failed: " + err.Error()
+			_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, status, time.Now())
 			return err
 		}
+	}
+
+	const maxConcurrent = 3
+	sem := make(chan struct{}, maxConcurrent)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		doneCnt  atomic.Int32
+	)
+	total := len(instances)
+	for _, inst := range instances {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(instName string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if runCtx.Err() != nil {
+				return
+			}
+			destCopy := *dest
+			if _, err := s.runRestic(runCtx, &destCopy, instName, "check", "--read-data-subset=5%", "--json"); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				errMu.Unlock()
+				return
+			}
+			n := int(doneCnt.Add(1))
+			s.app.Jobs.Progress(job.ID, 10+(n*85)/total, fmt.Sprintf("Checked %s (%d/%d)", instName, n, total))
+		}(inst)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "failed: "+firstErr.Error(), time.Now())
+		return firstErr
 	}
 	_ = s.app.DB.UpdateBackupDestinationCheck(dest.ID, "ok", time.Now())
 	return nil

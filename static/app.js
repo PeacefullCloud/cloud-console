@@ -114,9 +114,18 @@
         return;
       }
       var done = function () {
-        var original = copyBtn.innerHTML;
+        if (copyBtn._copyOriginalHtml === undefined) {
+          copyBtn._copyOriginalHtml = copyBtn.innerHTML;
+        }
+        if (copyBtn._copyTimer) {
+          clearTimeout(copyBtn._copyTimer);
+        }
         copyBtn.textContent = "Copied";
-        setTimeout(function () { copyBtn.innerHTML = original; }, 1400);
+        copyBtn._copyTimer = setTimeout(function () {
+          copyBtn.innerHTML = copyBtn._copyOriginalHtml;
+          delete copyBtn._copyOriginalHtml;
+          delete copyBtn._copyTimer;
+        }, 1400);
       };
       if (navigator.clipboard && window.isSecureContext) {
         navigator.clipboard.writeText(text).then(done, function () {});
@@ -349,6 +358,18 @@
     var match = url.match(/\/instances\/([^\/]+)\/state/);
     return match ? decodeURIComponent(match[1]) : null;
   }
+  var lastInstanceRefreshAt = 0;
+  function triggerInstanceRefresh(name) {
+    var now = Date.now();
+    if (now - lastInstanceRefreshAt < 150) {
+      return;
+    }
+    lastInstanceRefreshAt = now;
+    refreshInstanceTab();
+    if (name) {
+      pollInstanceHeader(name);
+    }
+  }
   document.addEventListener("htmx:afterRequest", function (event) {
     var detail = event.detail || {};
     if (!detail.successful) {
@@ -358,17 +379,14 @@
     if (!name) {
       return;
     }
-    refreshInstanceTab();
-    pollInstanceHeader(name);
+    triggerInstanceRefresh(name);
   });
   // The state response also triggers this event via HX-Trigger; refresh from
   // the current path in case a future form stops matching the pattern above.
   document.addEventListener("instance-updated", function () {
-    refreshInstanceTab();
     var match = window.location.pathname.match(/^\/instances\/([^\/]+)/);
-    if (match && match[1]) {
-      pollInstanceHeader(decodeURIComponent(match[1]));
-    }
+    var name = (match && match[1]) ? decodeURIComponent(match[1]) : null;
+    triggerInstanceRefresh(name);
   });
 
   // AJAX flash messages (out-of-band #flash-wrap / #settings-flash swaps)
@@ -613,12 +631,12 @@
     var hint = document.getElementById("destination-hint");
     var placeholders = {
       s3: "s3:https://endpoint/bucket/prefix",
-      sftp: "sftp:user@host:22/backups",
+      sftp: "sftp://user@host:23/backups",
       local: "/absolute/path/on/host"
     };
     var hints = {
       s3: "S3-compatible storage needs no SSH key. Access key and secret are optional when the endpoint provides credentials another way.",
-      sftp: "Enter the SFTP password for accounts that do not support keys (e.g. Hetzner Storage Box). Leave it blank and an Ed25519 keypair is generated instead — paste its public key into authorized_keys. A known_hosts entry enables strict host key checking.",
+      sftp: "Use sftp://user@host:port/path (Restic URL form); port 23 is common for Hetzner Storage Box. Enter the SFTP password for accounts that do not support keys. Leave it blank to generate an Ed25519 keypair — paste its public key into authorized_keys. A known_hosts entry enables strict host key checking.",
       local: "Local destinations are restricted to administrators and store backups on the console host filesystem."
     };
     function sync() {

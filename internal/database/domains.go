@@ -69,7 +69,12 @@ func (d *DB) ListDomainsForInstance(name string) ([]models.Domain, error) {
 
 // ListDomainsByInstance groups all domains by instance name.
 func (d *DB) ListDomainsByInstance() (map[string][]models.Domain, error) {
-	all, err := d.ListDomains()
+	return d.ListDomainsByInstanceScoped(models.Scope{Admin: true})
+}
+
+// ListDomainsByInstanceScoped groups domains visible to scope by instance name.
+func (d *DB) ListDomainsByInstanceScoped(scope models.Scope) (map[string][]models.Domain, error) {
+	all, err := d.ListDomainsScoped(scope)
 	if err != nil {
 		return nil, err
 	}

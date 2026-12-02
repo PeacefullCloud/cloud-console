@@ -115,6 +115,16 @@ func (d *DB) UpdateBackupDestinationCheck(id int64, status string, checkedAt tim
 	return err
 }
 
+// UpdateBackupDestinationKnownHosts pins SSH host keys learned on first
+// successful connection (TOFU) when no host key was previously stored.
+func (d *DB) UpdateBackupDestinationKnownHosts(id int64, knownHosts string) error {
+	_, err := d.sql.Exec(`
+		UPDATE backup_destinations
+		SET ssh_known_hosts = ?
+		WHERE id = ? AND TRIM(ssh_known_hosts) = ''`, knownHosts, id)
+	return err
+}
+
 func (d *DB) scanBackupDestination(s rowScanner) (*models.BackupDestination, error) {
 	var dest models.BackupDestination
 	var sealedPass, sealedS3, sealedSSH, sealedSFTPPass string

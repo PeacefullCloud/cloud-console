@@ -106,3 +106,94 @@ func TestWipeFinishedJobPayloads(t *testing.T) {
 		t.Error("a queued job's payload must be kept")
 	}
 }
+
+func TestDeleteBackupJobsScoped(t *testing.T) {
+	db := openTestDB(t)
+	alice, _ := db.CreateUser("alice", "pw", "operator")
+	bob, _ := db.CreateUser("bob", "pw", "operator")
+	for _, j := range []models.Job{
+		{ID: "a1b2c3d4e5f6000000000000", Kind: "restic.backup", OwnerID: alice.ID, Status: "failed"},
+		{ID: "a1b2c3d4e5f6000000000001", Kind: "backup.create", OwnerID: alice.ID, Status: "done"},
+		{ID: "a1b2c3d4e5f6000000000002", Kind: "restic.backup", OwnerID: alice.ID, Status: "running"},
+		{ID: "a1b2c3d4e5f6000000000003", Kind: "restic.backup", OwnerID: bob.ID, Status: "done"},
+	} {
+		if err := db.CreateJob(&j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := db.DeleteFinishedBackupJobsScoped(models.Scope{UserID: alice.ID})
+	if err != nil || n != 2 {
+		t.Fatalf("deleted %d, %v; want 2", n, err)
+	}
+	remaining, err := db.ListBackupJobsScoped(models.Scope{Admin: true}, 25)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("remaining jobs = %+v, %v; want 2", remaining, err)
+	}
+	for _, j := range remaining {
+		if j.ID != "a1b2c3d4e5f6000000000002" && j.ID != "a1b2c3d4e5f6000000000003" {
+			t.Errorf("unexpected deleted job %q still present", j.ID)
+		}
+	}
+
+	// One job can be removed individually, but only if it is finished.
+	if err := db.CreateJob(&models.Job{
+		ID: "a1b2c3d4e5f6000000000004", Kind: "restic.prune", OwnerID: alice.ID, Status: "done",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err = db.DeleteJobScoped(models.Scope{UserID: alice.ID}, "a1b2c3d4e5f6000000000004")
+	if err != nil || n != 1 {
+		t.Fatalf("single delete = %d, %v; want 1", n, err)
+	}
+}
+
+func TestListBackupJobsScoped(t *testing.T) {
+	db := openTestDB(t)
+	alice, err := db.CreateUser("alice", "pw", "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := db.CreateUser("bob", "pw", "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := []models.Job{
+		{ID: "local-done", Kind: "backup.create", OwnerID: alice.ID, Status: "done"},
+		{ID: "restic-active", Kind: "restic.backup", OwnerID: alice.ID, Status: "running"},
+		{ID: "check", Kind: "restic.check", OwnerID: alice.ID, Status: "failed"},
+		{ID: "instances", Kind: "instance.create", OwnerID: alice.ID, Status: "queued"},
+		{ID: "other-tenant", Kind: "restic.backup", OwnerID: bob.ID, Status: "done"},
+	}
+	for _, j := range jobs {
+		if err := db.CreateJob(&j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scope := models.Scope{UserID: alice.ID}
+	got, err := db.ListBackupJobsScoped(scope, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("backup jobs = %+v, want 3", got)
+	}
+	if got[0].ID != "restic-active" || got[0].Status != "running" {
+		t.Fatalf("active job must come first, got %+v", got[0])
+	}
+	seen := map[string]bool{}
+	for _, j := range got {
+		seen[j.ID] = true
+	}
+	for _, id := range []string{"restic-active", "check", "local-done"} {
+		if !seen[id] {
+			t.Errorf("missing job %q in %+v", id, got)
+		}
+	}
+
+	all, err := db.ListBackupJobsScoped(models.Scope{Admin: true}, 25)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("admin backup jobs = %d, %v; want 4", len(all), err)
+	}
+}

@@ -159,8 +159,14 @@ func (s *Server) handleActivityExport(w http.ResponseWriter, r *http.Request) {
 
 	const page = 500
 	written := 0
-	for offset := 0; written < maxExportRows; offset += page {
-		rows, err := s.App.DB.ListActivity(page, offset)
+	var beforeID int64
+	for written < maxExportRows {
+		remaining := maxExportRows - written
+		limit := page
+		if remaining < limit {
+			limit = remaining
+		}
+		rows, err := s.App.DB.ListActivityBefore(beforeID, limit)
 		if err != nil {
 			s.log.Error("activity export", "err", err)
 			break
@@ -172,9 +178,10 @@ func (s *Server) handleActivityExport(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		written += len(rows)
-		if len(rows) < page {
+		if len(rows) < limit {
 			break
 		}
+		beforeID = rows[len(rows)-1].ID
 	}
 	cw.Flush()
 	s.App.Activity.Record(user.Username, "Export audit log", "", fmt.Sprintf("%d rows", written), nil)

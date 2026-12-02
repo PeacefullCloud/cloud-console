@@ -20,6 +20,7 @@ import (
 	"github.com/peaceful/cloud-console/internal/domains"
 	"github.com/peaceful/cloud-console/internal/instances"
 	"github.com/peaceful/cloud-console/internal/models"
+	"github.com/peaceful/cloud-console/internal/monitoring"
 	"github.com/peaceful/cloud-console/internal/sso"
 )
 
@@ -122,6 +123,15 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 // configured, so an attacker cannot burn Let's Encrypt rate limits with
 // arbitrary Host headers.
 func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil || !ip.IsLoopback() {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
 	if domain == "" {
 		http.Error(w, "missing domain", http.StatusBadRequest)
@@ -676,31 +686,88 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, recovery
 }
 
 // fillAdminSettings loads the settings that only administrators may see.
+// Independent Incus RPCs and SQLite reads run in parallel to keep the page fast.
 func (s *Server) fillAdminSettings(r *http.Request, data *settingsData) error {
-	host, err := s.Monitoring.HostStats()
-	if err != nil {
-		s.log.Warn("could not read host stats", "err", err)
-		host = &monitoringHostFallback
-	}
+	ctx := r.Context()
+	scope := scopeFrom(r)
 
-	users, err := s.App.DB.ListUsers()
-	if err != nil {
-		return err
-	}
+	var (
+		wg            sync.WaitGroup
+		host          *monitoring.Host
+		users         []models.User
+		usersErr      error
+		sessions      int
+		links         map[int64][]string
+		usage         map[int64]int
+		providers     []sso.ProviderView
+		caddyPreview  string
+		instanceCount int
+		runningCount  int
+	)
 
-	sessions, err := s.App.DB.CountSessions()
-	if err != nil {
-		s.log.Warn("could not count sessions", "err", err)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		h, err := s.Monitoring.HostStats()
+		if err != nil {
+			s.log.Warn("could not read host stats", "err", err)
+			h = &monitoringHostFallback
+		}
+		host = h
+	}()
+	go func() {
+		defer wg.Done()
+		if list, err := s.Instances.List(ctx, scope); err == nil {
+			running := 0
+			for _, i := range list {
+				if i.Running {
+					running++
+				}
+			}
+			instanceCount = len(list)
+			runningCount = running
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		caddyPreview = s.Domains.PreviewCaddyfile(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		users, usersErr = s.App.DB.ListUsers()
+		if usersErr != nil {
+			return
+		}
+		var err error
+		if sessions, err = s.App.DB.CountSessions(); err != nil {
+			s.log.Warn("could not count sessions", "err", err)
+		}
+		links = s.SSO.IdentityLabels()
+		if u, err := s.App.DB.InstanceCountsByOwner(); err != nil {
+			s.log.Warn("could not count instances per owner", "err", err)
+		} else {
+			usage = u
+		}
+		if p, err := s.SSO.ProviderViews(); err != nil {
+			s.log.Warn("could not list sso providers", "err", err)
+		} else {
+			providers = p
+		}
+	}()
+	wg.Wait()
+
+	if usersErr != nil {
+		return usersErr
 	}
 
 	data.Host = host
 	data.Users = users
-	data.Links = s.SSO.IdentityLabels()
-	if usage, err := s.App.DB.InstanceCountsByOwner(); err != nil {
-		s.log.Warn("could not count instances per owner", "err", err)
-	} else {
-		data.Usage = usage
-	}
+	data.Links = links
+	data.Usage = usage
+	data.Providers = providers
+	data.CaddyPreview = caddyPreview
+	data.InstanceCount = instanceCount
+	data.RunningCount = runningCount
 
 	data.S3Configured = s.App.Cfg.S3Configured()
 	data.S3Bucket = s.App.Cfg.S3Bucket
@@ -713,31 +780,13 @@ func (s *Server) fillAdminSettings(r *http.Request, data *settingsData) error {
 	data.CaddyPath = s.App.Cfg.CaddyConfigPath
 	data.CaddyAdmin = s.App.Cfg.CaddyAdminURL
 	data.CaddyReloadCmd = s.App.Cfg.CaddyReloadCmd
-	data.CaddyPreview = s.Domains.PreviewCaddyfile(r.Context())
 
 	data.SessionCount = sessions
 	data.MetricsInterval = s.App.Cfg.MetricsIntervalSeconds
 	data.MetricsRetention = s.App.Cfg.MetricsRetentionHours
 	data.JobWorkers = jobWorkerCount
 	data.IncusProject = s.App.Cfg.IncusProject
-
-	if providers, err := s.SSO.ProviderViews(); err != nil {
-		s.log.Warn("could not list sso providers", "err", err)
-	} else {
-		data.Providers = providers
-	}
 	data.SSOKeySet = s.App.Cfg.SSOKeySet()
-
-	if list, err := s.Instances.List(r.Context(), scopeFrom(r)); err == nil {
-		running := 0
-		for _, i := range list {
-			if i.Running {
-				running++
-			}
-		}
-		data.InstanceCount = len(list)
-		data.RunningCount = running
-	}
 	return nil
 }
 
@@ -827,12 +876,14 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := int64(atoiDefault(r.PathValue("id"), 0))
-	target, err := s.App.DB.GetUser(id)
+	var target *models.User
 	var notice string
+	err := checkAdminAccess(r)
 	if err == nil {
-		if aerr := checkAdminAccess(r); aerr != nil {
-			err = aerr
-		} else if target.ID == actor.ID {
+		target, err = s.App.DB.GetUser(id)
+	}
+	if err == nil {
+		if target.ID == actor.ID {
 			err = errors.New("you cannot delete your own account")
 		} else if target.Role == auth.RoleAdmin && s.adminCountExcept(target.ID) == 0 {
 			err = errors.New("cannot delete the last admin account")
@@ -1097,7 +1148,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		s.serveTOTPFragmentsWithCodes(w, r, nil, "Two-factor authentication is on.", codes)
 		return
 	}
-	s.succeed(w, r, "/settings", "Two-factor authentication is on.")
+	s.renderSettings(w, r, codes)
 }
 
 // handleTOTPDisable turns enforcement off after confirming the password.

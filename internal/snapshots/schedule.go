@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	incusapi "github.com/lxc/incus/v6/shared/api"
@@ -97,13 +98,23 @@ func (s *Scheduler) RunOnce(ctx context.Context) {
 		s.log.Warn("scheduled snapshots: could not list instances", "err", err)
 		return
 	}
+	const maxConcurrent = 4
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
 	for _, inst := range list {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		// A failure on one instance must not stop the others.
-		s.handle(ctx, inst.Name)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			// A failure on one instance must not stop the others.
+			s.handle(ctx, name)
+		}(inst.Name)
 	}
+	wg.Wait()
 }
 
 func (s *Scheduler) handle(ctx context.Context, name string) {
@@ -114,8 +125,9 @@ func (s *Scheduler) handle(ctx context.Context, name string) {
 	}
 
 	auto := autoSnapshots(snaps)
-	if len(auto) == 0 || s.now().Sub(auto[0].CreatedAt) >= s.interval {
-		snap := AutoPrefix + s.now().UTC().Format("20060102-150405")
+	now := s.now()
+	if len(auto) == 0 || now.Sub(auto[0].CreatedAt) >= s.interval {
+		snap := AutoPrefix + now.UTC().Format("20060102-150405")
 		if err := s.host.CreateSnapshot(ctx, name, snap, false); err != nil {
 			s.log.Warn("scheduled snapshot failed", "instance", name, "err", err)
 			return
@@ -128,20 +140,39 @@ func (s *Scheduler) handle(ctx context.Context, name string) {
 		if s.offsiteHook != nil {
 			s.offsiteHook(name)
 		}
-		// Re-read so retention counts the snapshot just taken.
-		if snaps, err = s.host.Snapshots(name); err != nil {
-			return
-		}
-		auto = autoSnapshots(snaps)
+		// Prepend the newly created snapshot in memory so retention counts it
+		// without making a second Snapshots RPC to Incus.
+		created := incusapi.InstanceSnapshot{Name: snap, CreatedAt: now}
+		auto = append([]incusapi.InstanceSnapshot{created}, auto...)
 	}
 
-	for _, old := range auto[min(s.keep, len(auto)):] {
-		if err := s.host.DeleteSnapshot(ctx, name, old.Name); err != nil {
-			s.log.Warn("scheduled snapshot cleanup failed", "instance", name, "snapshot", old.Name, "err", err)
-			continue
+	expired := auto[min(s.keep, len(auto)):]
+	if len(expired) <= 1 {
+		for _, old := range expired {
+			if err := s.host.DeleteSnapshot(ctx, name, old.Name); err != nil {
+				s.log.Warn("scheduled snapshot cleanup failed", "instance", name, "snapshot", old.Name, "err", err)
+				continue
+			}
+			_ = s.store.DeleteSnapshotMeta(name, old.Name)
 		}
-		_ = s.store.DeleteSnapshotMeta(name, old.Name)
+		return
 	}
+	var delWG sync.WaitGroup
+	delSem := make(chan struct{}, 4)
+	for _, old := range expired {
+		delWG.Add(1)
+		delSem <- struct{}{}
+		go func(snapName string) {
+			defer delWG.Done()
+			defer func() { <-delSem }()
+			if err := s.host.DeleteSnapshot(ctx, name, snapName); err != nil {
+				s.log.Warn("scheduled snapshot cleanup failed", "instance", name, "snapshot", snapName, "err", err)
+				return
+			}
+			_ = s.store.DeleteSnapshotMeta(name, snapName)
+		}(old.Name)
+	}
+	delWG.Wait()
 }
 
 // autoSnapshots returns the scheduler's snapshots, newest first.
