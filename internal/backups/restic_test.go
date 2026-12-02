@@ -134,7 +134,7 @@ func TestParseSFTPRepoAndKeyOpts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(opts) != 2 || opts[0] != "-o" || !strings.Contains(opts[1], "sftp.command=ssh -i ") || !strings.Contains(opts[1], "-p 23 -- u12345@box.example.com -s sftp") {
+	if len(opts) != 2 || opts[0] != "-o" || !strings.Contains(opts[1], "sftp.command=ssh -i ") || !strings.Contains(opts[1], "-p 23 -s -- u12345@box.example.com sftp") {
 		t.Fatalf("unexpected sftp opts: %#v", opts)
 	}
 	if len(env) != 0 {

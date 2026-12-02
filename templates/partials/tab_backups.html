@@ -1,5 +1,71 @@
+{{define "instance_backup_jobs"}}
+{{$inst := .Inst}}
+<div id="instance-backup-jobs"
+     hx-get="/instances/{{$inst.Name}}/backups/jobs"
+     hx-trigger="{{if .BackupJobsActive}}every 2s{{else}}every 15s{{end}}"
+     hx-target="this" hx-swap="outerHTML">
+  {{if .BackupJobs}}
+  <div class="card mb-16">
+    <div class="card-head">
+      <div class="grow">
+        <div class="card-title">Backup progress</div>
+        <p class="card-sub">
+          Queued, running and recent backup jobs for {{$inst.Name}}, updated live.
+        </p>
+      </div>
+      <a class="btn btn-sm" href="/backups">All backup jobs</a>
+    </div>
+    <div class="table-wrap mt-12">
+      <table class="table">
+        <thead>
+          <tr><th>Job</th><th>Status</th><th>Progress</th><th>Detail</th><th>Created</th><th class="tight"></th></tr>
+        </thead>
+        <tbody>
+          {{range .BackupJobs}}
+          <tr>
+            <td>
+              <div class="snap-name">{{jobTitle .Kind}}</div>
+              <div class="snap-meta mono">{{.ID}}</div>
+            </td>
+            <td><span class="pill {{jobPill .Status}}">{{.Status}}</span></td>
+            <td style="min-width:140px">
+              {{if eq .Status "running"}}
+              <div class="progress"><span style="width: {{.Progress}}%"></span></div>
+              {{else if eq .Status "queued"}}
+              <div class="progress"><span style="width: 2%"></span></div>
+              {{else if eq .Status "failed"}}
+              <div class="progress danger"><span style="width: 100%"></span></div>
+              {{else}}
+              <div class="progress"><span style="width: 100%"></span></div>
+              {{end}}
+            </td>
+            <td>
+              {{if .Error}}<div class="job-err">{{publicDetail .Error}}</div>{{end}}
+              {{if .Message}}<div class="job-msg">{{publicDetail .Message}}</div>{{end}}
+            </td>
+            <td class="muted nowrap">{{date .CreatedAt}}</td>
+            <td>
+              {{if and (canWrite $.User) (not (or (eq .Status "queued") (eq .Status "running")))}}
+              <form method="post" action="/backups/jobs/{{.ID}}/delete" data-confirm="Remove this backup job record?">
+                <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                <input type="hidden" name="next" value="/instances/{{$inst.Name}}?tab=backups">
+                <button class="btn btn-sm btn-danger" type="submit">Remove</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}
+
 {{define "tab_backups"}}
 {{$inst := .Inst}}
+{{template "instance_backup_jobs" .}}
 <div class="card">
   <div class="card-head">
     <div class="grow">
@@ -125,7 +191,7 @@
         {{end}}
       </select>
       <input type="text" name="backup_name" value="{{.SuggestedBackup}}" placeholder="snapshot label" style="flex:1 1 200px">
-      <button class="btn btn-primary" type="submit">Backup to Restic</button>
+      <button class="btn btn-primary" type="submit">Start Offsite Backup</button>
     </form>
     {{else}}
     <p class="hint mt-8">No Restic destinations configured yet. <a href="/backups">Add an S3 or SFTP destination</a> to start streaming off-site backups.</p>

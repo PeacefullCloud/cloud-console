@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/peaceful/cloud-console/internal/auth"
 	"github.com/peaceful/cloud-console/internal/backups"
+	"github.com/peaceful/cloud-console/internal/instances"
 	"github.com/peaceful/cloud-console/internal/models"
 	"github.com/peaceful/cloud-console/internal/sshkeys"
 )
@@ -42,19 +44,24 @@ func (s *Server) handleBackupDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	backup := r.PathValue("backup")
 	username := usernameOf(userFrom(r))
+	redirectTo := s.InstanceURL(name) + "?tab=backups"
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		redirectTo = next
+	}
 
-	err := checkWriteAccess(r)
-	if err == nil && s.Backups.InProgress(name, backup) {
-		err = errors.New("backup " + backup + " is still in progress — wait for it to finish")
+	if werr := checkWriteAccess(r); werr != nil {
+		s.App.Activity.Record(username, "Delete backup", name, backup, werr)
+		s.finish(w, r, redirectTo, werr, "")
+		return
 	}
-	if err == nil {
-		ctx, cancel := operationContext(r)
-		defer cancel()
-		err = s.Backups.Delete(ctx, name, backup)
-	}
+	job, err := s.Backups.EnqueueDelete(username, name, backup)
 	s.App.Activity.Record(username, "Delete backup", name, backup, err)
-
-	s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "Backup "+backup+" deleted.")
+	if err != nil {
+		s.finish(w, r, redirectTo, err, "")
+		return
+	}
+	s.setFlash(w, "ok", "Deleting backup "+backup+" (job "+job.ID+").")
+	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }
 
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
@@ -126,37 +133,48 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	dests, _ := s.App.DB.ListBackupDestinationsScoped(scope)
 	snaps, _ := s.App.DB.ListAllResticSnapshotsScoped(scope)
 
-	// Job status is persisted in SQLite, so it survives navigation and
-	// restarts. Show both active and recently finished backup jobs here: a
-	// failed off-site backup never creates a snapshot row, so without this the
-	// Backups page looks empty even though a job ran.
-	backupJobs, err := s.App.DB.ListBackupJobsScoped(scope, 25)
+	backupJobs, err := s.App.DB.ListBackupJobsScoped(scope, 50)
 	if err != nil {
 		s.log.Warn("could not list backup jobs", "err", err)
 	}
-	jobsActive := false
-	for _, job := range backupJobs {
-		if job.Status == "queued" || job.Status == "running" {
-			jobsActive = true
-			break
-		}
-	}
+	activeCount := countActiveJobs(backupJobs)
 
 	var total int64
+	instSet := map[string]struct{}{}
+	destSet := map[string]struct{}{}
 	for _, b := range list {
 		total += b.SizeBytes
+		if b.InstanceName != "" {
+			instSet[b.InstanceName] = struct{}{}
+		}
 	}
 	for _, sn := range snaps {
 		total += sn.DataAddedBytes
+		if sn.InstanceName != "" {
+			instSet[sn.InstanceName] = struct{}{}
+		}
+		if sn.DestinationName != "" {
+			destSet[sn.DestinationName] = struct{}{}
+		}
+	}
+	for _, d := range dests {
+		if d.Name != "" {
+			destSet[d.Name] = struct{}{}
+		}
 	}
 
 	data := backupsData{
 		baseData:           s.newBase(w, r, "backups", "Backups"),
+		Tab:                backupsTab(r.URL.Query().Get("tab")),
 		Backups:            list,
 		ResticDestinations: dests,
 		ResticSnapshots:    snaps,
 		BackupJobs:         backupJobs,
-		BackupJobsActive:   jobsActive,
+		BackupJobsActive:   activeCount > 0,
+		ActiveJobCount:     activeCount,
+		TotalBackups:       len(list) + len(snaps),
+		FilterInstances:    sortedSetKeys(instSet),
+		FilterDestinations: sortedSetKeys(destSet),
 		S3Enabled:          s.Backups.S3Configured(),
 		S3Bucket:           s.Backups.S3Bucket(),
 		TotalBytes:         total,
@@ -164,25 +182,42 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "backups", http.StatusOK, data)
 }
 
+func countActiveJobs(jobs []models.Job) int {
+	n := 0
+	for _, job := range jobs {
+		if job.Status == "queued" || job.Status == "running" {
+			n++
+		}
+	}
+	return n
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // handleBackupJobs re-renders the job card for HTMX polling. The card polls
 // itself quickly while work is in flight and slowly once everything settles,
 // so progress updates live but an idle page does not spam requests.
 func (s *Server) handleBackupJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.App.DB.ListBackupJobsScoped(scopeFrom(r), 25)
+	jobs, err := s.App.DB.ListBackupJobsScoped(scopeFrom(r), 50)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	active := false
-	for _, job := range jobs {
-		if job.Status == "queued" || job.Status == "running" {
-			active = true
-			break
-		}
-	}
+	activeCount := countActiveJobs(jobs)
 	if err := s.Renderer.RenderPartial(w, "backups", "backup_jobs", backupJobsData{
 		BackupJobs:       jobs,
-		BackupJobsActive: active,
+		BackupJobsActive: activeCount > 0,
+		ActiveJobCount:   activeCount,
 		CSRF:             csrfFrom(r),
 		User:             userFrom(r),
 	}); err != nil {
@@ -195,25 +230,59 @@ func (s *Server) handleBackupJobs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBackupJobsClear(w http.ResponseWriter, r *http.Request) {
 	username := usernameOf(userFrom(r))
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, "/backups?tab=jobs", werr, "")
 		return
 	}
 	n, err := s.App.DB.DeleteFinishedBackupJobsScoped(scopeFrom(r))
 	s.App.Activity.Record(username, "Clear backup jobs", "", strconv.FormatInt(n, 10), err)
 	msg := fmt.Sprintf("Cleared %d finished backup job(s).", n)
-	s.finish(w, r, "/backups", err, msg)
+	s.finish(w, r, "/backups?tab=jobs", err, msg)
+}
+
+// handleInstanceBackupJobs re-renders the per-instance backup progress card
+// inside an instance's Backups tab for HTMX live polling.
+func (s *Server) handleInstanceBackupJobs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	jobs, err := s.App.DB.ListBackupJobsForInstanceScoped(scopeFrom(r), name, 10)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	active := hasActiveJob(jobs)
+	if err := s.Renderer.RenderPartial(w, "instance", "instance_backup_jobs", instanceBackupJobsData{
+		Inst:             &instances.Instance{Name: name},
+		BackupJobs:       jobs,
+		BackupJobsActive: active,
+		CSRF:             csrfFrom(r),
+		User:             userFrom(r),
+	}); err != nil {
+		s.log.Error("render instance backup jobs", "instance", name, "err", err)
+	}
+}
+
+func hasActiveJob(jobs []models.Job) bool {
+	for _, job := range jobs {
+		if job.Status == "queued" || job.Status == "running" {
+			return true
+		}
+	}
+	return false
 }
 
 // handleBackupJobDelete removes a single finished job record.
 func (s *Server) handleBackupJobDelete(w http.ResponseWriter, r *http.Request) {
 	username := usernameOf(userFrom(r))
+	redirectTo := "/backups?tab=jobs"
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		redirectTo = next
+	}
 	id := r.PathValue("jobid")
 	if !pathJobID.MatchString(id) {
-		s.finish(w, r, "/backups", errors.New("invalid job id"), "")
+		s.finish(w, r, redirectTo, errors.New("invalid job id"), "")
 		return
 	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, redirectTo, werr, "")
 		return
 	}
 	n, err := s.App.DB.DeleteJobScoped(scopeFrom(r), id)
@@ -221,7 +290,7 @@ func (s *Server) handleBackupJobDelete(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("job not found or still running")
 	}
 	s.App.Activity.Record(username, "Delete backup job", id, "", err)
-	s.finish(w, r, "/backups", err, "Backup job removed.")
+	s.finish(w, r, redirectTo, err, "Backup job removed.")
 }
 
 func (s *Server) destinationAllowed(r *http.Request, id int64) (*models.BackupDestination, error) {
@@ -244,7 +313,7 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 	}
 	if werr := checkWriteAccess(r); werr != nil {
 		s.App.Activity.Record(user.Username, "Add backup destination", "", "", werr)
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, "/backups?tab=destinations", werr, "")
 		return
 	}
 
@@ -253,11 +322,11 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 	repoURL := strings.TrimSpace(r.FormValue("repo_url"))
 	repoPass := r.FormValue("repo_password")
 	if name == "" || repoURL == "" || repoPass == "" {
-		s.finish(w, r, "/backups", errors.New("name, repository URL and encryption password are required"), "")
+		s.finish(w, r, "/backups?tab=destinations", errors.New("name, repository URL and encryption password are required"), "")
 		return
 	}
 	if kind != "s3" && kind != "sftp" && kind != "local" {
-		s.finish(w, r, "/backups", errors.New("destination kind must be s3, sftp or local"), "")
+		s.finish(w, r, "/backups?tab=destinations", errors.New("destination kind must be s3, sftp or local"), "")
 		return
 	}
 
@@ -292,7 +361,7 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 
 	if err := backups.ValidateDestination(dest, auth.CanAdmin(user.Role)); err != nil {
 		s.App.Activity.Record(user.Username, "Add backup destination", name, kind, err)
-		s.finish(w, r, "/backups", err, "")
+		s.finish(w, r, "/backups?tab=destinations", err, "")
 		return
 	}
 
@@ -300,7 +369,7 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 		// Password-based SFTP (e.g. Hetzner Storage Box) needs no keypair.
 		pub, priv, _, err := sshkeys.Generate("cloud-console-restic-" + user.Username)
 		if err != nil {
-			s.finish(w, r, "/backups", err, "")
+			s.finish(w, r, "/backups?tab=destinations", err, "")
 			return
 		}
 		dest.SSHPublicKey = pub
@@ -317,18 +386,18 @@ func (s *Server) handleBackupDestinationCreate(w http.ResponseWriter, r *http.Re
 			msg = "SFTP destination " + name + " added. Copy its SSH public key into your storage server's authorized_keys."
 		}
 	}
-	s.finish(w, r, "/backups", err, msg)
+	s.finish(w, r, "/backups?tab=destinations", err, msg)
 }
 
 func (s *Server) handleBackupDestinationDelete(w http.ResponseWriter, r *http.Request) {
 	username := usernameOf(userFrom(r))
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
-		s.finish(w, r, "/backups", errors.New("invalid destination"), "")
+		s.finish(w, r, "/backups?tab=destinations", errors.New("invalid destination"), "")
 		return
 	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, "/backups?tab=destinations", werr, "")
 		return
 	}
 	dest, err := s.destinationAllowed(r, id)
@@ -336,59 +405,59 @@ func (s *Server) handleBackupDestinationDelete(w http.ResponseWriter, r *http.Re
 		err = s.App.DB.DeleteBackupDestination(dest.ID)
 	}
 	s.App.Activity.Record(username, "Delete backup destination", strconv.FormatInt(id, 10), "", err)
-	s.finish(w, r, "/backups", err, "Backup destination removed.")
+	s.finish(w, r, "/backups?tab=destinations", err, "Backup destination removed.")
 }
 
 func (s *Server) handleBackupDestinationCheck(w http.ResponseWriter, r *http.Request) {
 	username := usernameOf(userFrom(r))
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
-		s.finish(w, r, "/backups", errors.New("invalid destination"), "")
+		s.finish(w, r, "/backups?tab=destinations", errors.New("invalid destination"), "")
 		return
 	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, "/backups?tab=destinations", werr, "")
 		return
 	}
 	dest, err := s.destinationAllowed(r, id)
 	if err != nil {
-		s.finish(w, r, "/backups", err, "")
+		s.finish(w, r, "/backups?tab=destinations", err, "")
 		return
 	}
 	job, err := s.Backups.EnqueueResticCheck(username, dest.ID)
 	s.App.Activity.Record(username, "Verify backup destination", dest.Name, "", err)
 	if err != nil {
-		s.finish(w, r, "/backups", err, "")
+		s.finish(w, r, "/backups?tab=destinations", err, "")
 		return
 	}
 	s.setFlash(w, "ok", "Verifying "+dest.Name+" (job "+job.ID+").")
-	http.Redirect(w, r, "/backups", http.StatusSeeOther)
+	http.Redirect(w, r, "/backups?tab=jobs", http.StatusSeeOther)
 }
 
 func (s *Server) handleBackupDestinationPrune(w http.ResponseWriter, r *http.Request) {
 	username := usernameOf(userFrom(r))
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
-		s.finish(w, r, "/backups", errors.New("invalid destination"), "")
+		s.finish(w, r, "/backups?tab=destinations", errors.New("invalid destination"), "")
 		return
 	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, "/backups", werr, "")
+		s.finish(w, r, "/backups?tab=destinations", werr, "")
 		return
 	}
 	dest, err := s.destinationAllowed(r, id)
 	if err != nil {
-		s.finish(w, r, "/backups", err, "")
+		s.finish(w, r, "/backups?tab=destinations", err, "")
 		return
 	}
 	job, err := s.Backups.EnqueueResticPrune(username, dest.ID, "")
 	s.App.Activity.Record(username, "Prune backup destination", dest.Name, "", err)
 	if err != nil {
-		s.finish(w, r, "/backups", err, "")
+		s.finish(w, r, "/backups?tab=destinations", err, "")
 		return
 	}
 	s.setFlash(w, "ok", "Pruning "+dest.Name+" according to retention policy (job "+job.ID+").")
-	http.Redirect(w, r, "/backups", http.StatusSeeOther)
+	http.Redirect(w, r, "/backups?tab=jobs", http.StatusSeeOther)
 }
 
 func (s *Server) handleResticBackupCreate(w http.ResponseWriter, r *http.Request) {
@@ -453,27 +522,34 @@ func (s *Server) handleResticSnapshotRestore(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleResticSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	username := usernameOf(userFrom(r))
+	redirectTo := s.InstanceURL(name) + "?tab=backups"
+	if next := safeNext(r.FormValue("next")); next != "/" {
+		redirectTo = next
+	}
 	if werr := checkWriteAccess(r); werr != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", werr, "")
+		s.finish(w, r, redirectTo, werr, "")
 		return
 	}
 	snapRowID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || snapRowID <= 0 {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", errors.New("invalid snapshot"), "")
+		s.finish(w, r, redirectTo, errors.New("invalid snapshot"), "")
 		return
 	}
 	snap, err := s.App.DB.GetResticSnapshot(snapRowID)
 	if err != nil || snap.InstanceName != name {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", errors.New("snapshot not found"), "")
+		s.finish(w, r, redirectTo, errors.New("snapshot not found"), "")
 		return
 	}
 	if _, err := s.destinationAllowed(r, snap.DestinationID); err != nil {
-		s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "")
+		s.finish(w, r, redirectTo, err, "")
 		return
 	}
-	ctx, cancel := operationContext(r)
-	defer cancel()
-	err = s.Backups.DeleteResticSnapshot(ctx, snap.ID)
+	job, err := s.Backups.EnqueueResticDelete(username, snap.ID)
 	s.App.Activity.Record(username, "Delete Restic snapshot", name, snap.SnapshotID, err)
-	s.finish(w, r, s.InstanceURL(name)+"?tab=backups", err, "Restic snapshot removed.")
+	if err != nil {
+		s.finish(w, r, redirectTo, err, "")
+		return
+	}
+	s.setFlash(w, "ok", "Deleting off-site snapshot "+snap.SnapshotID+" (job "+job.ID+").")
+	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }

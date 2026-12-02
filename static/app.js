@@ -591,6 +591,224 @@
   syncInstanceType();
   syncCreateSummary();
   setupBackupDestinationForm();
+  // Backups page tabs, live filters, and post-HTMX-swap filter persistence.
+  function setupBackupsPage() {
+    var tabsNav = document.querySelector(".backups-tabs");
+    if (!tabsNav) {
+      return;
+    }
+
+    function activateTab(id, focusSelector) {
+      var panel = document.querySelector('[data-backups-panel="' + id + '"]');
+      if (!panel) {
+        return false;
+      }
+      document.querySelectorAll("[data-backups-panel]").forEach(function (el) {
+        el.hidden = el !== panel;
+      });
+      document.querySelectorAll(".backups-tabs [data-backups-tab]").forEach(function (tab) {
+        var active = tab.getAttribute("data-backups-tab") === id;
+        tab.classList.toggle("active", active);
+        if (active) {
+          tab.setAttribute("aria-current", "page");
+        } else {
+          tab.removeAttribute("aria-current");
+        }
+      });
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", "/backups?tab=" + encodeURIComponent(id));
+      }
+      if (focusSelector) {
+        var target = document.querySelector(focusSelector);
+        if (target && typeof target.focus === "function") {
+          target.focus();
+        }
+      }
+      return true;
+    }
+
+    document.addEventListener("click", function (event) {
+      var link = event.target.closest("a[data-backups-tab], a[data-open-backups-tab]");
+      if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      var id = link.getAttribute("data-backups-tab") || link.getAttribute("data-open-backups-tab");
+      var focusSel = link.getAttribute("data-focus-target");
+      if (activateTab(id, focusSel)) {
+        event.preventDefault();
+      }
+    });
+
+    // --- Backups tab filters ---
+    var backupType = "all";
+    var searchInput = document.getElementById("backups-search");
+    var instSelect = document.getElementById("backups-instance-filter");
+    var destSelect = document.getElementById("backups-dest-filter");
+
+    function applyBackupsFilter() {
+      var q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+      var inst = instSelect ? instSelect.value : "";
+      var dest = destSelect ? destSelect.value : "";
+      var visibleTotal = 0;
+
+      document.querySelectorAll("[data-backup-section]").forEach(function (sec) {
+        var secType = sec.getAttribute("data-backup-section");
+        var secVisible = 0;
+        sec.querySelectorAll("[data-backup-row]").forEach(function (row) {
+          var rType = row.getAttribute("data-backup-type") || secType;
+          var rInst = row.getAttribute("data-backup-instance") || "";
+          var rDest = row.getAttribute("data-backup-dest") || "";
+          var rSearch = (row.getAttribute("data-backup-search") || "").toLowerCase();
+          var show = (backupType === "all" || rType === backupType) &&
+                     (!inst || rInst === inst) &&
+                     (!dest || rDest === dest) &&
+                     (!q || rSearch.indexOf(q) !== -1);
+          row.hidden = !show;
+          if (show) { secVisible++; }
+        });
+        sec.hidden = secVisible === 0;
+        visibleTotal += secVisible;
+      });
+
+      var countEl = document.getElementById("backups-filter-count");
+      if (countEl) {
+        countEl.textContent = visibleTotal + " shown";
+      }
+      var emptyEl = document.getElementById("backups-filter-empty");
+      if (emptyEl) {
+        emptyEl.classList.toggle("hidden", visibleTotal > 0);
+      }
+    }
+
+    document.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-backup-type-filter]");
+      if (btn) {
+        event.preventDefault();
+        backupType = btn.getAttribute("data-backup-type-filter") || "all";
+        document.querySelectorAll("[data-backup-type-filter]").forEach(function (b) {
+          var active = b.getAttribute("data-backup-type-filter") === backupType;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        applyBackupsFilter();
+        return;
+      }
+      if (event.target.closest("[data-reset-backup-filters]")) {
+        event.preventDefault();
+        backupType = "all";
+        if (searchInput) { searchInput.value = ""; }
+        if (instSelect) { instSelect.value = ""; }
+        if (destSelect) { destSelect.value = ""; }
+        document.querySelectorAll("[data-backup-type-filter]").forEach(function (b) {
+          var active = b.getAttribute("data-backup-type-filter") === "all";
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        applyBackupsFilter();
+      }
+    });
+    if (searchInput) { searchInput.addEventListener("input", applyBackupsFilter); }
+    if (instSelect) { instSelect.addEventListener("change", applyBackupsFilter); }
+    if (destSelect) { destSelect.addEventListener("change", applyBackupsFilter); }
+
+    // --- Jobs tab filters (persisted across HTMX 2s/15s swaps) ---
+    var jobStatus = "all";
+    var jobSearch = document.getElementById("backup-jobs-search");
+
+    function applyJobsFilter() {
+      var container = document.getElementById("backup-jobs");
+      if (!container) { return; }
+      var q = jobSearch ? jobSearch.value.trim().toLowerCase() : "";
+      var rows = container.querySelectorAll("[data-job-row]");
+      var visible = 0;
+      rows.forEach(function (row) {
+        var st = row.getAttribute("data-job-status") || "";
+        var text = (row.getAttribute("data-job-search") || "").toLowerCase();
+        var show = (jobStatus === "all" || st === jobStatus) && (!q || text.indexOf(q) !== -1);
+        row.hidden = !show;
+        if (show) { visible++; }
+      });
+      var card = container.querySelector(".card");
+      var empty = document.getElementById("backup-jobs-filter-empty");
+      if (rows.length > 0 && card && empty) {
+        card.hidden = visible === 0;
+        empty.classList.toggle("hidden", visible > 0);
+      }
+      var badge = document.getElementById("backups-jobs-badge");
+      if (badge) {
+        var activeCount = parseInt(container.getAttribute("data-active-count") || "0", 10);
+        if (activeCount > 0) {
+          badge.hidden = false;
+          badge.classList.add("tab-count-active");
+          badge.textContent = activeCount + " active";
+        } else if (rows.length > 0) {
+          badge.hidden = false;
+          badge.classList.remove("tab-count-active");
+          badge.textContent = String(rows.length);
+        } else {
+          badge.hidden = true;
+        }
+      }
+    }
+
+    document.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-job-status-filter]");
+      if (btn) {
+        event.preventDefault();
+        jobStatus = btn.getAttribute("data-job-status-filter") || "all";
+        document.querySelectorAll("[data-job-status-filter]").forEach(function (b) {
+          var active = b.getAttribute("data-job-status-filter") === jobStatus;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        applyJobsFilter();
+        return;
+      }
+      if (event.target.closest("[data-reset-job-filters]")) {
+        event.preventDefault();
+        jobStatus = "all";
+        if (jobSearch) { jobSearch.value = ""; }
+        document.querySelectorAll("[data-job-status-filter]").forEach(function (b) {
+          var active = b.getAttribute("data-job-status-filter") === "all";
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        applyJobsFilter();
+      }
+    });
+    if (jobSearch) { jobSearch.addEventListener("input", applyJobsFilter); }
+    document.body.addEventListener("htmx:afterSwap", function (event) {
+      var target = event.detail && event.detail.target;
+      if (target && (target.id === "backup-jobs" || target.querySelector("#backup-jobs"))) {
+        applyJobsFilter();
+      }
+    });
+
+    // --- Destinations tab type filter ---
+    var destKind = "all";
+    document.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-dest-kind-filter]");
+      if (!btn) { return; }
+      event.preventDefault();
+      destKind = btn.getAttribute("data-dest-kind-filter") || "all";
+      document.querySelectorAll("[data-dest-kind-filter]").forEach(function (b) {
+        var active = b.getAttribute("data-dest-kind-filter") === destKind;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      var visible = 0;
+      document.querySelectorAll("[data-dest-row]").forEach(function (row) {
+        var show = destKind === "all" || row.getAttribute("data-dest-kind") === destKind;
+        row.hidden = !show;
+        if (show) { visible++; }
+      });
+      var countEl = document.getElementById("dest-filter-count");
+      if (countEl) {
+        countEl.textContent = visible + " destination" + (visible === 1 ? "" : "s");
+      }
+    });
+  }
+  setupBackupsPage();
 
   // Application images are container-only; disable the VM option while the
   // apps platform is selected. The server validates this regardless.
@@ -616,37 +834,151 @@
     }
   }
 
-  // The destination form serves S3, SFTP and local repositories. Show only the
-  // credentials that apply to the selected kind, including the known_hosts
-  // field that SFTP uses for strict host key verification.
+  // Generic modal dialog open/close + streamlined Add Backup Destination wizard.
   function setupBackupDestinationForm() {
+    var modal = document.getElementById("add-destination-modal");
+    if (modal) {
+      document.addEventListener("click", function (event) {
+        var openBtn = event.target.closest("[data-open-modal]");
+        if (openBtn) {
+          var target = document.getElementById(openBtn.getAttribute("data-open-modal"));
+          if (target && typeof target.showModal === "function") {
+            event.preventDefault();
+            target.showModal();
+            var nameInput = target.querySelector("#destination-name");
+            if (nameInput) { nameInput.focus(); }
+          }
+          return;
+        }
+        var closeBtn = event.target.closest("[data-close-modal]");
+        if (closeBtn) {
+          var dlg = closeBtn.closest("dialog");
+          if (dlg && typeof dlg.close === "function") {
+            dlg.close();
+          }
+        }
+      });
+      modal.addEventListener("click", function (event) {
+        if (event.target === modal) {
+          modal.close();
+        }
+      });
+    }
+
     var form = document.getElementById("destination-form");
-    var kind = document.getElementById("destination-kind");
-    if (!form || !kind) {
+    if (!form) {
       return;
     }
+    var kindInputs = form.querySelectorAll('input[name="kind"]');
     var s3Fields = document.getElementById("destination-s3-fields");
     var sftpFields = document.getElementById("destination-sftp-fields");
+    var nameInput = document.getElementById("destination-name");
+    var repoLabel = document.getElementById("destination-repo-label");
     var repoURL = document.getElementById("destination-repo-url");
-    var hint = document.getElementById("destination-hint");
-    var placeholders = {
-      s3: "s3:https://endpoint/bucket/prefix",
-      sftp: "sftp://user@host:23/backups",
-      local: "/absolute/path/on/host"
+    var urlHint = document.getElementById("destination-url-hint");
+    var sftpAuthBtns = form.querySelectorAll("[data-sftp-auth]");
+    var sftpAuthHint = document.getElementById("dest-sftp-auth-hint");
+    var sftpPassWrap = document.getElementById("dest-sftp-pass-wrap");
+    var sftpPassInput = document.getElementById("dest-sftp-pass");
+    var sftpAuthMode = "key";
+
+    var copy = {
+      s3: {
+        namePlaceholder: "e.g. Cloudflare R2",
+        repoLabel: "Repository URL",
+        repoPlaceholder: "s3:https://endpoint/bucket/prefix",
+        urlHint: "Format: s3:https://endpoint/bucket/prefix"
+      },
+      sftp: {
+        namePlaceholder: "e.g. Hetzner Storage Box",
+        repoLabel: "SFTP repository URL",
+        repoPlaceholder: "sftp://user@host:23/backups",
+        urlHint: "Format: sftp://user@host:port/path (port 23 for Hetzner Storage Box)"
+      },
+      local: {
+        namePlaceholder: "e.g. Local archive disk",
+        repoLabel: "Directory path",
+        repoPlaceholder: "/mnt/backups/restic",
+        urlHint: "Absolute path on the console host filesystem (administrators only)."
+      }
     };
-    var hints = {
-      s3: "S3-compatible storage needs no SSH key. Access key and secret are optional when the endpoint provides credentials another way.",
-      sftp: "Use sftp://user@host:port/path (Restic URL form); port 23 is common for Hetzner Storage Box. Enter the SFTP password for accounts that do not support keys. Leave it blank to generate an Ed25519 keypair — paste its public key into authorized_keys. A known_hosts entry enables strict host key checking.",
-      local: "Local destinations are restricted to administrators and store backups on the console host filesystem."
-    };
-    function sync() {
-      var value = kind.value;
-      if (s3Fields) { s3Fields.hidden = value !== "s3"; }
-      if (sftpFields) { sftpFields.hidden = value !== "sftp"; }
-      if (repoURL && placeholders[value]) { repoURL.placeholder = placeholders[value]; }
-      if (hint && hints[value]) { hint.textContent = hints[value]; }
+
+    function setSectionEnabled(container, enabled) {
+      if (!container) { return; }
+      container.hidden = !enabled;
+      container.querySelectorAll("input, select, textarea").forEach(function (el) {
+        el.disabled = !enabled;
+      });
     }
-    kind.addEventListener("change", sync);
+
+    function syncSFTPAuth() {
+      var isSFTP = selectedKind() === "sftp";
+      var usePass = isSFTP && sftpAuthMode === "password";
+      sftpAuthBtns.forEach(function (btn) {
+        var active = btn.getAttribute("data-sftp-auth") === sftpAuthMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      if (sftpPassWrap) { sftpPassWrap.hidden = !usePass; }
+      if (sftpPassInput) {
+        sftpPassInput.disabled = !usePass;
+        sftpPassInput.required = usePass;
+        if (!usePass) { sftpPassInput.value = ""; }
+      }
+      if (sftpAuthHint) {
+        sftpAuthHint.textContent = usePass
+          ? "Connects using the SFTP account password (ideal for Hetzner Storage Box sub-accounts)."
+          : "An Ed25519 keypair will be created automatically. Paste its public key into authorized_keys.";
+      }
+    }
+
+    function selectedKind() {
+      for (var i = 0; i < kindInputs.length; i++) {
+        if (kindInputs[i].checked) { return kindInputs[i].value; }
+      }
+      return "s3";
+    }
+
+    function sync() {
+      var value = selectedKind();
+      setSectionEnabled(s3Fields, value === "s3");
+      setSectionEnabled(sftpFields, value === "sftp");
+      syncSFTPAuth();
+      var cfg = copy[value] || copy.s3;
+      if (nameInput) { nameInput.placeholder = cfg.namePlaceholder; }
+      if (repoLabel) { repoLabel.textContent = cfg.repoLabel; }
+      if (repoURL) { repoURL.placeholder = cfg.repoPlaceholder; }
+      if (urlHint) { urlHint.textContent = cfg.urlHint; }
+    }
+
+    kindInputs.forEach(function (radio) {
+      radio.addEventListener("change", sync);
+    });
+    sftpAuthBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        sftpAuthMode = btn.getAttribute("data-sftp-auth") || "key";
+        syncSFTPAuth();
+        if (sftpAuthMode === "password" && sftpPassInput) {
+          sftpPassInput.focus();
+        }
+      });
+    });
+
+    // Keep the retention summary header in sync if the user customizes values.
+    var retentionSummary = document.getElementById("dest-retention-summary");
+    var keepLast = document.getElementById("dest-keep-last");
+    var keepDaily = document.getElementById("dest-keep-daily");
+    var keepWeekly = document.getElementById("dest-keep-weekly");
+    function syncRetention() {
+      if (!retentionSummary || !keepLast || !keepDaily || !keepWeekly) { return; }
+      retentionSummary.textContent = "· Keep " + (keepLast.value || "7") + " last, " +
+        (keepDaily.value || "0") + " daily, " + (keepWeekly.value || "0") + " weekly";
+    }
+    [keepLast, keepDaily, keepWeekly].forEach(function (el) {
+      if (el) { el.addEventListener("input", syncRetention); }
+    });
+
     sync();
+    syncRetention();
   }
 })();

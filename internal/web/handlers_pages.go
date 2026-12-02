@@ -282,7 +282,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 
 // handleActiveJobs renders just the job tracker for HTMX polling.
 func (s *Server) handleActiveJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.App.DB.ListActiveJobsScoped(scopeFrom(r))
+	jobs, err := s.App.DB.ListActiveNonBackupJobsScoped(scopeFrom(r))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -396,7 +396,7 @@ func (s *Server) jobFeed(scope models.Scope) *feed {
 // renderJobTracker renders the job_list partial and returns its HTML plus a
 // fingerprint used to detect changes between polls.
 func (s *Server) renderJobTracker(scope models.Scope) (string, string, error) {
-	jobs, err := s.App.DB.ListActiveJobsScoped(scope)
+	jobs, err := s.App.DB.ListActiveNonBackupJobsScoped(scope)
 	if err != nil {
 		return "", "", err
 	}

@@ -184,6 +184,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /instances/{name}/snapshots/{snapshot}/delete", s.requireInstance(s.handleSnapshotDelete))
 	m.HandleFunc("POST /instances/{name}/snapshots/{snapshot}/restore", s.requireInstance(s.handleSnapshotRestore))
 
+	m.HandleFunc("GET /instances/{name}/backups/jobs", s.requireInstance(s.handleInstanceBackupJobs))
 	m.HandleFunc("POST /instances/{name}/backups", s.requireInstance(s.handleBackupCreate))
 	m.HandleFunc("POST /instances/{name}/backups/{backup}/delete", s.requireInstance(s.handleBackupDelete))
 	m.HandleFunc("POST /instances/{name}/backups/{backup}/restore", s.requireInstance(s.handleBackupRestore))
@@ -562,7 +563,7 @@ func (s *Server) newBase(w http.ResponseWriter, r *http.Request, nav, title stri
 // withJobs attaches the active jobs the signed-in user may see so the tracker
 // can render inline.
 func (s *Server) withJobs(base baseData, r *http.Request) baseData {
-	if jobs, err := s.App.DB.ListActiveJobsScoped(scopeFrom(r)); err == nil {
+	if jobs, err := s.App.DB.ListActiveNonBackupJobsScoped(scopeFrom(r)); err == nil {
 		base.Jobs = jobs
 	}
 	return base

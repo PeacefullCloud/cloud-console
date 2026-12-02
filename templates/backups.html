@@ -1,296 +1,558 @@
 {{define "title"}}Backups{{end}}
 
-{{- /* Live backup job history. Context: .BackupJobs and .BackupJobsActive.
-      The same partial serves the page and the HTMX refresh endpoint. */ -}}
+{{- /* Live backup job table. Context: .BackupJobs, .BackupJobsActive, .ActiveJobCount.
+      The filter toolbar lives outside this element so HTMX refreshes never
+      reset search input focus or active filter pills. */ -}}
 {{define "backup_jobs"}}
-<div id="backup-jobs" class="card mb-16"
+<div id="backup-jobs"
+     data-active-count="{{.ActiveJobCount}}"
      hx-get="/backups/jobs"
      hx-trigger="{{if .BackupJobsActive}}every 2s{{else}}every 15s{{end}}"
      hx-target="this" hx-swap="outerHTML">
-  <div class="card-head">
-    <div class="grow">
-      <div class="card-title">Backup jobs</div>
-      <p class="card-sub">
-        Queued, running and recently finished backup operations, with live progress. Job status is stored with the job, so it stays visible when you move between pages.
-      </p>
-    </div>
-    {{if canWrite .User}}
-    <form method="post" action="/backups/jobs/clear" data-confirm="Clear all finished backup jobs from this list? Running jobs are kept.">
-      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-      <button class="btn btn-sm" type="submit">Clear finished</button>
-    </form>
-    {{end}}
-  </div>
   {{if .BackupJobs}}
-  <div class="table-wrap mt-12">
-    <table class="table">
-      <thead>
-        <tr><th>Job</th><th>Target</th><th>Status</th><th>Progress</th><th>Detail</th><th>Created</th><th class="tight"></th></tr>
-      </thead>
-      <tbody>
-        {{range .BackupJobs}}
-        <tr>
-          <td>
-            <div class="snap-name">{{jobTitle .Kind}}</div>
-            <div class="snap-meta mono">{{.ID}}</div>
-          </td>
-          <td class="mono muted">{{.Target}}</td>
-          <td><span class="pill {{jobPill .Status}}">{{.Status}}</span></td>
-          <td style="min-width:140px">
-            {{if eq .Status "running"}}
-            <div class="progress"><span style="width: {{.Progress}}%"></span></div>
-            {{else if eq .Status "queued"}}
-            <div class="progress"><span style="width: 2%"></span></div>
-            {{else if eq .Status "failed"}}
-            <div class="progress danger"><span style="width: 100%"></span></div>
-            {{else}}
-            <div class="progress"><span style="width: 100%"></span></div>
-            {{end}}
-          </td>
-          <td>
-            {{if .Error}}<div class="job-err">{{publicDetail .Error}}</div>{{end}}
-            {{if .Message}}<div class="job-msg">{{publicDetail .Message}}</div>{{end}}
-          </td>
-          <td class="muted nowrap">{{date .CreatedAt}}</td>
-          <td>
-            {{if and (canWrite $.User) (not (or (eq .Status "queued") (eq .Status "running")))}}
-            <form method="post" action="/backups/jobs/{{.ID}}/delete" data-confirm="Remove this backup job record?">
-              <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-              <button class="btn btn-sm btn-danger" type="submit">Remove</button>
-            </form>
-            {{end}}
-          </td>
-        </tr>
-        {{end}}
-      </tbody>
-    </table>
+  <div class="card">
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr><th>Job</th><th>Target</th><th>Status</th><th>Progress</th><th>Detail</th><th>Created</th><th class="tight"></th></tr>
+        </thead>
+        <tbody>
+          {{range .BackupJobs}}
+          <tr data-job-row
+              data-job-status="{{if or (eq .Status "queued") (eq .Status "running")}}active{{else if eq .Status "failed"}}failed{{else}}done{{end}}"
+              data-job-search="{{jobTitle .Kind}} {{.Target}} {{.ID}} {{.Status}} {{publicDetail .Message}} {{publicDetail .Error}}">
+            <td>
+              <div class="snap-name">{{jobTitle .Kind}}</div>
+              <div class="snap-meta mono">{{.ID}}</div>
+            </td>
+            <td class="mono muted">{{.Target}}</td>
+            <td><span class="pill {{jobPill .Status}}">{{.Status}}</span></td>
+            <td style="min-width:140px">
+              {{if eq .Status "running"}}
+              <div class="progress"><span style="width: {{.Progress}}%"></span></div>
+              {{else if eq .Status "queued"}}
+              <div class="progress"><span style="width: 2%"></span></div>
+              {{else if eq .Status "failed"}}
+              <div class="progress danger"><span style="width: 100%"></span></div>
+              {{else}}
+              <div class="progress"><span style="width: 100%"></span></div>
+              {{end}}
+            </td>
+            <td>
+              {{if .Error}}<div class="job-err">{{publicDetail .Error}}</div>{{end}}
+              {{if .Message}}<div class="job-msg">{{publicDetail .Message}}</div>{{end}}
+            </td>
+            <td class="muted nowrap">{{date .CreatedAt}}</td>
+            <td>
+              {{if and (canWrite $.User) (not (or (eq .Status "queued") (eq .Status "running")))}}
+              <form method="post" action="/backups/jobs/{{.ID}}/delete" data-confirm="Remove this backup job record?">
+                <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                <input type="hidden" name="next" value="/backups?tab=jobs">
+                <button class="btn btn-sm btn-danger" type="submit">Remove</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="empty hidden" id="backup-jobs-filter-empty">
+    <h3>No jobs match these filters</h3>
+    <p>Try switching the status filter or clearing your search query.</p>
+    <button class="btn" type="button" data-reset-job-filters>Reset filters</button>
   </div>
   {{else}}
-  <div class="empty mt-12">
+  <div class="empty">
     <h3>No backup jobs yet</h3>
-    <p>Create a local backup or stream one to a Restic destination to see its progress here.</p>
+    <p>Start an off-site or local backup from an instance's Backups tab, or verify a destination to see live progress here.</p>
+    <a class="btn" href="/instances">Browse instances</a>
   </div>
   {{end}}
 </div>
 {{end}}
 
 {{define "content"}}
+{{$tab := or .Tab "backups"}}
 <div class="wrap">
   <div class="page-head">
     <div class="grow">
       <h1>Backups</h1>
       <p class="page-sub">
-        {{len .Backups}} backup{{if ne (len .Backups) 1}}s{{end}} · {{bytes .TotalBytes}} archived
-        {{if .S3Enabled}}· exported to <span class="mono">{{.S3Bucket}}</span>{{else}}· stored on the console's disk only{{end}}
+        <span>{{len .ResticSnapshots}} off-site</span>
+        <span class="dot-sep">•</span>
+        <span>{{len .Backups}} local</span>
+        <span class="dot-sep">•</span>
+        <span>{{bytes .TotalBytes}} archived</span>
+        {{if .S3Enabled}}
+        <span class="dot-sep">•</span>
+        <span>S3 bucket <span class="mono">{{.S3Bucket}}</span></span>
+        {{end}}
+        {{if gt .ActiveJobCount 0}}
+        <span class="dot-sep">•</span>
+        <span class="meta-stat"><span class="meta-dot"></span>{{.ActiveJobCount}} running</span>
+        {{end}}
       </p>
     </div>
+    {{if canWrite .User}}
+    <div class="page-actions">
+      <button class="btn btn-primary" type="button" data-open-modal="add-destination-modal">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        Add destination
+      </button>
+    </div>
+    {{end}}
   </div>
 
   {{if .Error}}<div class="flash flash-err">{{.Error}}</div>{{end}}
   {{if .Notice}}<div class="flash flash-ok">{{.Notice}}</div>{{end}}
 
-  {{template "backup_jobs" .}}
+  <nav class="tabs backups-tabs" aria-label="Backups sections">
+    <a class="tab {{if eq $tab "backups"}}active{{end}}" href="/backups?tab=backups" data-backups-tab="backups" {{if eq $tab "backups"}}aria-current="page"{{end}}>
+      Backups
+      {{if gt .TotalBackups 0}}<span class="tab-count">{{.TotalBackups}}</span>{{end}}
+    </a>
+    <a class="tab {{if eq $tab "jobs"}}active{{end}}" href="/backups?tab=jobs" data-backups-tab="jobs" {{if eq $tab "jobs"}}aria-current="page"{{end}}>
+      Jobs
+      <span id="backups-jobs-badge" class="tab-count {{if gt .ActiveJobCount 0}}tab-count-active{{end}}" {{if and (eq .ActiveJobCount 0) (eq (len .BackupJobs) 0)}}hidden{{end}}>
+        {{if gt .ActiveJobCount 0}}{{.ActiveJobCount}} active{{else}}{{len .BackupJobs}}{{end}}
+      </span>
+    </a>
+    <a class="tab {{if eq $tab "destinations"}}active{{end}}" href="/backups?tab=destinations" data-backups-tab="destinations" {{if eq $tab "destinations"}}aria-current="page"{{end}}>
+      Destinations
+      {{if .ResticDestinations}}<span class="tab-count">{{len .ResticDestinations}}</span>{{end}}
+    </a>
+  </nav>
 
-  {{if not .S3Enabled}}
-  {{if not .ResticDestinations}}
-  <div class="flash flash-warn">
-    No off-site backup destination is configured yet. Add an S3 or SFTP Restic destination below for encrypted, deduplicated off-site backups.
-  </div>
-  {{end}}
-  {{end}}
-
-  <div class="card mb-16">
-    <div class="card-head">
-      <div class="grow">
-        <div class="card-title">Backup Destinations (Restic)</div>
-        <p class="card-sub">
-          Bring your own S3-compatible bucket or SFTP server. Backups stream uncompressed directly into Restic with zstd compression, client-side encryption, and content-defined deduplication.
-        </p>
-      </div>
+  {{/* ---------------- Tab 1: Backups (Off-site + Local) ---------------- */}}
+  <section class="backups-panel" data-backups-panel="backups" aria-label="Backups"{{if ne $tab "backups"}} hidden{{end}}>
+    {{if and (not .S3Enabled) (not .ResticDestinations)}}
+    <div class="flash flash-warn" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <span>No off-site destination is configured yet. Add an S3 or SFTP target for encrypted, deduplicated off-site backups.</span>
+      {{if canWrite .User}}
+      <a class="btn btn-sm" href="/backups?tab=destinations" data-open-backups-tab="destinations">Configure destination</a>
+      {{end}}
     </div>
+    {{end}}
 
-    {{if canWrite .User}}
-    <form method="post" action="/backups/destinations" class="mt-12" id="destination-form">
-      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-      <div class="row-wrap">
-        <input type="text" name="name" placeholder="Destination name (e.g. Hetzner Box)" required style="flex:1 1 180px">
-        <select name="kind" id="destination-kind" style="flex:0 0 110px">
-          <option value="s3">S3</option>
-          <option value="sftp">SFTP</option>
-          {{if canAdmin .User}}<option value="local">Local</option>{{end}}
+    {{if or .ResticSnapshots .Backups}}
+    <div class="toolbar">
+      <div class="toolbar-search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input type="search" id="backups-search" placeholder="Search instance, snapshot or destination..." aria-label="Search backups">
+      </div>
+      <div class="toolbar-group">
+        <div class="segmented" role="group" aria-label="Filter by backup type">
+          <button type="button" class="active" data-backup-type-filter="all" aria-pressed="true">All ({{.TotalBackups}})</button>
+          <button type="button" data-backup-type-filter="offsite" aria-pressed="false">Off-site ({{len .ResticSnapshots}})</button>
+          <button type="button" data-backup-type-filter="local" aria-pressed="false">Local ({{len .Backups}})</button>
+        </div>
+        {{if .FilterInstances}}
+        <select id="backups-instance-filter" class="filter-select" aria-label="Filter by instance">
+          <option value="">All instances</option>
+          {{range .FilterInstances}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
-        <input type="text" name="repo_url" id="destination-repo-url" placeholder="s3:https://endpoint/bucket/prefix" required style="flex:2 1 300px">
-        <input type="password" name="repo_password" placeholder="Repository encryption password" required style="flex:1 1 180px">
+        {{end}}
+        {{if .FilterDestinations}}
+        <select id="backups-dest-filter" class="filter-select" aria-label="Filter by destination">
+          <option value="">All destinations</option>
+          {{range .FilterDestinations}}<option value="{{.}}">{{.}}</option>{{end}}
+        </select>
+        {{end}}
       </div>
-      <div class="row-wrap mt-8" id="destination-s3-fields">
-        <input type="text" name="s3_access_key" placeholder="S3 Access Key" style="flex:1 1 150px">
-        <input type="password" name="s3_secret_key" placeholder="S3 Secret Key" style="flex:1 1 150px">
-        <input type="text" name="s3_region" placeholder="S3 Region (optional)" style="flex:0 1 130px">
-      </div>
-      <div class="row-wrap mt-8" id="destination-sftp-fields" hidden>
-        <input type="password" name="sftp_password" placeholder="SFTP password (blank = generate SSH key)" autocomplete="new-password" style="flex:1 1 240px">
-        <input type="text" name="ssh_known_hosts" placeholder="SSH known_hosts entry (optional, enables strict host key checking)" style="flex:1 1 340px">
-      </div>
-      <div class="row-wrap mt-8">
-        <input type="number" name="keep_last" value="7" min="1" title="Keep last N snapshots" style="width:70px">
-        <input type="number" name="keep_daily" value="7" min="0" title="Keep daily snapshots" style="width:70px">
-        <input type="number" name="keep_weekly" value="4" min="0" title="Keep weekly snapshots" style="width:70px">
-        <button class="btn btn-primary" type="submit">Add destination</button>
-      </div>
-      <p class="hint mt-8" id="destination-hint">For SFTP use <code>sftp://user@host:port/path</code> (e.g. port 23 on Hetzner Storage Box). An Ed25519 keypair is generated automatically; paste its public key into your storage server's <code>authorized_keys</code>.</p>
-    </form>
-    {{end}}
-
-    {{if .ResticDestinations}}
-    <div class="table-wrap mt-16">
-      <table class="table">
-        <thead>
-          <tr><th>Destination</th><th>Type</th><th>Repository</th><th>Retention</th><th>Last check</th><th class="tight"></th></tr>
-        </thead>
-        <tbody>
-          {{range .ResticDestinations}}
-          <tr>
-            <td>
-              <div class="snap-name">{{.Name}}</div>
-              {{if .SSHPublicKey}}
-              <div class="snap-meta mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{{.SSHPublicKey}}">SSH pub: {{.SSHPublicKey}}</div>
-              {{end}}
-            </td>
-            <td><span class="pill pill-info">{{.Kind}}</span></td>
-            <td class="mono muted">{{.RepoURL}}</td>
-            <td class="muted nowrap">{{.KeepLast}}L / {{.KeepDaily}}D / {{.KeepWeekly}}W</td>
-            <td class="muted nowrap">{{if .LastCheckStatus}}{{.LastCheckStatus}}{{else}}never{{end}}</td>
-            <td>
-              {{if canWrite $.User}}
-              <div class="row-tight">
-                <form method="post" action="/backups/destinations/{{.ID}}/check">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm" type="submit" title="Verify 5% of repository data">Verify</button>
-                </form>
-                <form method="post" action="/backups/destinations/{{.ID}}/prune" data-confirm="Prune old snapshots in {{.Name}} according to its retention policy?">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm" type="submit">Prune</button>
-                </form>
-                <form method="post" action="/backups/destinations/{{.ID}}/delete" data-confirm="Remove destination {{.Name}} from the console? Remote data is kept.">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm btn-danger" type="submit">Remove</button>
-                </form>
-              </div>
-              {{end}}
-            </td>
-          </tr>
-          {{end}}
-        </tbody>
-      </table>
+      <span class="toolbar-meta" id="backups-filter-count">{{.TotalBackups}} shown</span>
     </div>
-    {{end}}
-  </div>
 
-  {{if .ResticSnapshots}}
-  <div class="card mb-16">
-    <div class="card-head">
-      <div class="grow">
-        <div class="card-title">Restic Snapshots</div>
-        <p class="card-sub">Deduplicated, encrypted off-site snapshots.</p>
+    {{if .ResticSnapshots}}
+    <div class="card" data-backup-section="offsite">
+      <div class="card-head">
+        <div class="grow">
+          <div class="card-title">Offsite snapshots</div>
+          <p class="card-sub">Encrypted, deduplicated snapshots stored offsite.</p>
+        </div>
       </div>
-    </div>
-    <div class="table-wrap mt-12">
-      <table class="table">
-        <thead>
-          <tr><th>Snapshot</th><th>Instance</th><th>Destination</th><th>Created</th><th class="num">Size</th><th class="num">Added</th><th class="tight"></th></tr>
-        </thead>
-        <tbody>
-          {{range .ResticSnapshots}}
-          <tr>
-            <td><span class="mono">{{.SnapshotID}}</span> {{if .BackupName}}<span class="muted">({{.BackupName}})</span>{{end}}</td>
-            <td><a href="/instances/{{.InstanceName}}?tab=backups">{{.InstanceName}}</a></td>
-            <td>{{.DestinationName}} <span class="pill">{{.DestinationKind}}</span></td>
-            <td class="muted nowrap">{{date .CreatedAt}}</td>
-            <td class="num">{{bytes .SizeBytes}}</td>
-            <td class="num muted">{{bytes .DataAddedBytes}}</td>
-            <td>
-              {{if canWrite $.User}}
-              <div class="row-tight">
-                <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/restore" data-confirm="Restore {{.InstanceName}} from Restic snapshot {{.SnapshotID}}?">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm" type="submit">Restore</button>
-                </form>
-                <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/delete" data-confirm="Delete Restic snapshot {{.SnapshotID}} from {{.DestinationName}}?">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm btn-danger" type="submit">Delete</button>
-                </form>
-              </div>
-              {{end}}
-            </td>
-          </tr>
-          {{end}}
-        </tbody>
-      </table>
-    </div>
-  </div>
-  {{end}}
-
-  {{if .Backups}}
-  <div class="card">
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr><th>Backup</th><th>Instance</th><th>Created</th><th>Status</th><th>Storage</th><th class="num">Size</th><th class="tight"></th></tr>
-        </thead>
-        <tbody>
-          {{range .Backups}}
-          <tr>
-            <td>
-              <div class="snap-name">{{.Name}}</div>
-              {{if .Error}}<div class="snap-meta" style="color:var(--red)">{{publicDetail .Error}}</div>{{end}}
-            </td>
-            <td><a href="/instances/{{.InstanceName}}?tab=backups">{{.InstanceName}}</a></td>
-            <td class="muted nowrap">{{date .CreatedAt}}</td>
-            <td>
-              {{if eq .Status "complete"}}<span class="pill pill-ok">complete</span>
-              {{else if eq .Status "running"}}<span class="pill pill-info">running</span>
-              {{else if eq .Status "failed"}}<span class="pill pill-err">failed</span>
-              {{else}}<span class="pill">{{.Status}}</span>{{end}}
-            </td>
-            <td>
-              <div class="row-tight">
-                {{if .LocalExists}}<span class="pill pill-ok">local</span>{{end}}
-                {{if .InS3}}<span class="pill pill-info">s3</span>{{end}}
-              </div>
-            </td>
-            <td class="num">{{bytes .SizeBytes}}</td>
-            <td>
-              {{if .Busy}}
-              <span class="pill pill-info" title="A backup operation is still running for this archive">in progress</span>
-              {{else}}
-              <div class="row-tight">
-                {{if or .LocalExists .InS3}}
-                <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/restore"
-                      data-confirm="Restore {{.InstanceName}} from {{.Name}}? The instance is deleted and re-created.">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm" type="submit">Restore</button>
-                </form>
+      <div class="table-wrap mt-12">
+        <table class="table">
+          <thead>
+            <tr><th>Snapshot</th><th>Instance</th><th>Destination</th><th>Created</th><th class="num">Size</th><th class="num">Added</th><th class="tight"></th></tr>
+          </thead>
+          <tbody>
+            {{range .ResticSnapshots}}
+            <tr data-backup-row
+                data-backup-type="offsite"
+                data-backup-instance="{{.InstanceName}}"
+                data-backup-dest="{{.DestinationName}}"
+                data-backup-search="{{.SnapshotID}} {{.BackupName}} {{.InstanceName}} {{.DestinationName}} {{.DestinationKind}}">
+              <td>
+                <div class="snap-name mono">{{.SnapshotID}}</div>
+                {{if .BackupName}}<div class="snap-meta">{{.BackupName}}</div>{{end}}
+              </td>
+              <td><a href="/instances/{{.InstanceName}}?tab=backups">{{.InstanceName}}</a></td>
+              <td>{{.DestinationName}} <span class="pill">{{.DestinationKind}}</span></td>
+              <td class="muted nowrap">{{date .CreatedAt}}</td>
+              <td class="num">{{bytes .SizeBytes}}</td>
+              <td class="num muted">{{bytes .DataAddedBytes}}</td>
+              <td>
+                {{if canWrite $.User}}
+                <div class="row-tight">
+                  <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/restore" data-confirm="Restore {{.InstanceName}} from off-site snapshot {{.SnapshotID}}?">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <button class="btn btn-sm" type="submit">Restore</button>
+                  </form>
+                  <form method="post" action="/instances/{{.InstanceName}}/restic/{{.ID}}/delete" data-confirm="Delete snapshot {{.SnapshotID}} from {{.DestinationName}}?">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <input type="hidden" name="next" value="/backups?tab=jobs">
+                    <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+                  </form>
+                </div>
                 {{end}}
-                <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/delete"
-                      data-confirm="Delete backup {{.Name}}?">
-                  <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-                  <button class="btn btn-sm btn-danger" type="submit">Delete</button>
-                </form>
-              </div>
-              {{end}}
-            </td>
-          </tr>
-          {{end}}
-        </tbody>
-      </table>
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
     </div>
-  </div>
-  {{else}}
-  <div class="empty">
-    <h3>No backups yet</h3>
-    <p>Create one from an instance's Backups tab.</p>
-    <a class="btn" href="/instances">Browse instances</a>
-  </div>
+    {{end}}
+
+    {{if .Backups}}
+    <div class="card" data-backup-section="local">
+      <div class="card-head">
+        <div class="grow">
+          <div class="card-title">Local archives</div>
+          <p class="card-sub">Portable instance archives stored on this host{{if .S3Enabled}} or exported to {{.S3Bucket}}{{end}}.</p>
+        </div>
+      </div>
+      <div class="table-wrap mt-12">
+        <table class="table">
+          <thead>
+            <tr><th>Backup</th><th>Instance</th><th>Created</th><th>Status</th><th>Storage</th><th class="num">Size</th><th class="tight"></th></tr>
+          </thead>
+          <tbody>
+            {{range .Backups}}
+            <tr data-backup-row
+                data-backup-type="local"
+                data-backup-instance="{{.InstanceName}}"
+                data-backup-dest=""
+                data-backup-search="{{.Name}} {{.InstanceName}} {{.Status}}">
+              <td>
+                <div class="snap-name">{{.Name}}</div>
+                {{if .Error}}<div class="snap-meta" style="color:var(--red)">{{publicDetail .Error}}</div>{{end}}
+              </td>
+              <td><a href="/instances/{{.InstanceName}}?tab=backups">{{.InstanceName}}</a></td>
+              <td class="muted nowrap">{{date .CreatedAt}}</td>
+              <td>
+                {{if eq .Status "complete"}}<span class="pill pill-ok">complete</span>
+                {{else if eq .Status "running"}}<span class="pill pill-info">running</span>
+                {{else if eq .Status "failed"}}<span class="pill pill-err">failed</span>
+                {{else}}<span class="pill">{{.Status}}</span>{{end}}
+              </td>
+              <td>
+                <div class="row-tight">
+                  {{if .LocalExists}}<span class="pill pill-ok">local</span>{{end}}
+                  {{if .InS3}}<span class="pill pill-info">s3</span>{{end}}
+                </div>
+              </td>
+              <td class="num">{{bytes .SizeBytes}}</td>
+              <td>
+                {{if .Busy}}
+                <span class="pill pill-info" title="A backup operation is still running for this archive">in progress</span>
+                {{else if canWrite $.User}}
+                <div class="row-tight">
+                  {{if or .LocalExists .InS3}}
+                  <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/restore"
+                        data-confirm="Restore {{.InstanceName}} from {{.Name}}? The instance is deleted and re-created.">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <button class="btn btn-sm" type="submit">Restore</button>
+                  </form>
+                  {{end}}
+                  <form method="post" action="/instances/{{.InstanceName}}/backups/{{.Name}}/delete"
+                        data-confirm="Delete backup {{.Name}}?">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <input type="hidden" name="next" value="/backups?tab=jobs">
+                    <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+                  </form>
+                </div>
+                {{end}}
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {{end}}
+
+    <div class="empty hidden" id="backups-filter-empty">
+      <h3>No backups match these filters</h3>
+      <p>Try broadening your search or resetting the active filters.</p>
+      <button class="btn" type="button" data-reset-backup-filters>Reset filters</button>
+    </div>
+    {{else}}
+    <div class="empty">
+      <h3>No backups yet</h3>
+      <p>Create a local backup or start an off-site backup from any instance's Backups tab.</p>
+      <a class="btn" href="/instances">Browse instances</a>
+    </div>
+    {{end}}
+  </section>
+
+  {{/* ---------------- Tab 2: Jobs ---------------- */}}
+  <section class="backups-panel" data-backups-panel="jobs" aria-label="Backup jobs"{{if ne $tab "jobs"}} hidden{{end}}>
+    <div class="toolbar">
+      <div class="toolbar-search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input type="search" id="backup-jobs-search" placeholder="Filter by target, job type or ID..." aria-label="Filter backup jobs">
+      </div>
+      <div class="toolbar-group">
+        <div class="segmented" role="group" aria-label="Filter jobs by status">
+          <button type="button" class="active" data-job-status-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-job-status-filter="active" aria-pressed="false">Active</button>
+          <button type="button" data-job-status-filter="done" aria-pressed="false">Done</button>
+          <button type="button" data-job-status-filter="failed" aria-pressed="false">Failed</button>
+        </div>
+        {{if canWrite .User}}
+        <form method="post" action="/backups/jobs/clear" data-confirm="Clear all finished backup jobs from this list? Running jobs are kept.">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <button class="btn btn-sm" type="submit">Clear finished</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+
+    {{template "backup_jobs" .}}
+  </section>
+
+  {{/* ---------------- Tab 3: Destinations ---------------- */}}
+  <section class="backups-panel" data-backups-panel="destinations" aria-label="Backup destinations"{{if ne $tab "destinations"}} hidden{{end}}>
+    {{if .ResticDestinations}}
+    {{if gt (len .ResticDestinations) 1}}
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <span class="small muted">Type</span>
+        <div class="segmented" role="group" aria-label="Filter destinations by type">
+          <button type="button" class="active" data-dest-kind-filter="all" aria-pressed="true">All ({{len .ResticDestinations}})</button>
+          <button type="button" data-dest-kind-filter="s3" aria-pressed="false">S3</button>
+          <button type="button" data-dest-kind-filter="sftp" aria-pressed="false">SFTP</button>
+          {{if canAdmin .User}}<button type="button" data-dest-kind-filter="local" aria-pressed="false">Local</button>{{end}}
+        </div>
+      </div>
+      <span class="toolbar-meta" id="dest-filter-count">{{len .ResticDestinations}} destinations</span>
+    </div>
+    {{end}}
+
+    <div class="card">
+      <div class="card-head">
+        <div class="grow">
+          <div class="card-title">Configured destinations</div>
+          <p class="card-sub">Encrypted off-site targets available for streaming instance backups.</p>
+        </div>
+      </div>
+      <div class="table-wrap mt-12">
+        <table class="table">
+          <thead>
+            <tr><th>Destination</th><th>Type</th><th>Repository</th><th>Retention</th><th>Last check</th><th class="tight"></th></tr>
+          </thead>
+          <tbody>
+            {{range .ResticDestinations}}
+            <tr data-dest-row data-dest-kind="{{.Kind}}">
+              <td>
+                <div class="snap-name">{{.Name}}</div>
+                {{if .SSHPublicKey}}
+                <div class="dest-key-row">
+                  <span class="snap-meta mono dest-key-preview" title="{{.SSHPublicKey}}">{{.SSHPublicKey}}</span>
+                  <button type="button" class="btn btn-sm" data-copy="{{.SSHPublicKey}}">Copy SSH key</button>
+                </div>
+                {{end}}
+              </td>
+              <td><span class="pill pill-info">{{.Kind}}</span></td>
+              <td class="mono muted">{{.RepoURL}}</td>
+              <td class="muted nowrap">{{.KeepLast}}L / {{.KeepDaily}}D / {{.KeepWeekly}}W</td>
+              <td class="nowrap">
+                {{if .LastCheckStatus}}
+                <span class="pill {{if hasPrefix .LastCheckStatus "ok"}}pill-ok{{else}}pill-warn{{end}}">{{.LastCheckStatus}}</span>
+                {{else}}
+                <span class="muted small">Never verified</span>
+                {{end}}
+              </td>
+              <td>
+                {{if canWrite $.User}}
+                <div class="row-tight">
+                  <form method="post" action="/backups/destinations/{{.ID}}/check">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <button class="btn btn-sm" type="submit" title="Verify repository reachability and integrity">Verify</button>
+                  </form>
+                  <form method="post" action="/backups/destinations/{{.ID}}/prune" data-confirm="Prune old snapshots in {{.Name}} according to its retention policy?">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <button class="btn btn-sm" type="submit">Prune</button>
+                  </form>
+                  <form method="post" action="/backups/destinations/{{.ID}}/delete" data-confirm="Remove destination {{.Name}} from the console? Remote data is kept.">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <button class="btn btn-sm btn-danger" type="submit">Remove</button>
+                  </form>
+                </div>
+                {{end}}
+              </td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {{end}}
+
+    {{if not .ResticDestinations}}
+    <div class="empty">
+      <h3>No off-site destinations yet</h3>
+      <p>Connect an S3-compatible bucket or an SFTP server like Hetzner Storage Box for encrypted, deduplicated backups.</p>
+      {{if canWrite .User}}
+      <button class="btn btn-primary" type="button" data-open-modal="add-destination-modal">Add destination</button>
+      {{end}}
+    </div>
+    {{end}}
+
+    {{if not (canWrite .User)}}
+    {{template "read_only_note" .}}
+    {{end}}
+  </section>
+
+  {{if canWrite .User}}
+  <dialog class="modal" id="add-destination-modal" aria-labelledby="add-dest-title">
+    <form method="post" action="/backups/destinations" id="destination-form" class="modal-box">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+      <div class="modal-head">
+        <div class="grow">
+          <h2 class="modal-title" id="add-dest-title">Add backup destination</h2>
+          <p class="modal-sub">Encrypted, deduplicated off-site storage powered by Restic.</p>
+        </div>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field">
+          <label>Storage provider</label>
+          <div class="kind-picker" role="radiogroup" aria-label="Storage provider">
+            <label class="kind-card">
+              <input type="radio" name="kind" value="s3" checked>
+              <span class="kind-card-body">
+                <span class="kind-card-title">S3-compatible</span>
+                <span class="kind-card-sub">AWS S3, R2, B2, MinIO</span>
+              </span>
+            </label>
+            <label class="kind-card">
+              <input type="radio" name="kind" value="sftp">
+              <span class="kind-card-body">
+                <span class="kind-card-title">SFTP</span>
+                <span class="kind-card-sub">Hetzner Box, SSH server</span>
+              </span>
+            </label>
+            {{if canAdmin .User}}
+            <label class="kind-card">
+              <input type="radio" name="kind" value="local">
+              <span class="kind-card-body">
+                <span class="kind-card-title">Local path</span>
+                <span class="kind-card-sub">Host directory (admin)</span>
+              </span>
+            </label>
+            {{end}}
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field" style="flex:1 1 200px">
+            <label for="destination-name">Name</label>
+            <input id="destination-name" type="text" name="name" placeholder="e.g. Cloudflare R2" required>
+          </div>
+          <div class="field" style="flex:2 1 280px">
+            <label for="destination-repo-url" id="destination-repo-label">Repository URL</label>
+            <input id="destination-repo-url" type="text" name="repo_url" placeholder="s3:https://endpoint/bucket/prefix" required>
+          </div>
+        </div>
+        <p class="hint" id="destination-url-hint" style="margin-top:-6px">Format: <span class="mono">s3:https://endpoint/bucket/prefix</span></p>
+
+        {{/* S3-only credentials */}}
+        <div id="destination-s3-fields" class="dest-kind-section">
+          <div class="field-row">
+            <div class="field">
+              <label for="dest-s3-access">Access key ID <span class="muted">(optional)</span></label>
+              <input id="dest-s3-access" type="text" name="s3_access_key" placeholder="AKIA..." autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="dest-s3-secret">Secret access key <span class="muted">(optional)</span></label>
+              <input id="dest-s3-secret" type="password" name="s3_secret_key" placeholder="Secret key" autocomplete="new-password">
+            </div>
+            <div class="field" style="flex:0 1 150px">
+              <label for="dest-s3-region">Region <span class="muted">(optional)</span></label>
+              <input id="dest-s3-region" type="text" name="s3_region" placeholder="auto">
+            </div>
+          </div>
+        </div>
+
+        {{/* SFTP-only credentials */}}
+        <div id="destination-sftp-fields" class="dest-kind-section" hidden>
+          <div class="field">
+            <label>Authentication</label>
+            <div class="segmented" role="group" aria-label="SFTP authentication method">
+              <button type="button" class="active" data-sftp-auth="key" aria-pressed="true">SSH key (auto-generated)</button>
+              <button type="button" data-sftp-auth="password" aria-pressed="false">Password</button>
+            </div>
+            <p class="hint" id="dest-sftp-auth-hint">An Ed25519 keypair will be created automatically. Paste its public key into your server's <span class="mono">authorized_keys</span>.</p>
+          </div>
+
+          <div class="field" id="dest-sftp-pass-wrap" hidden>
+            <label for="dest-sftp-pass">SFTP password</label>
+            <input id="dest-sftp-pass" type="password" name="sftp_password" placeholder="Storage server password" autocomplete="new-password" disabled>
+          </div>
+
+          <details class="modal-disclosure">
+            <summary>SSH host key verification <span class="muted">(optional)</span></summary>
+            <div class="modal-disclosure-body">
+              <div class="field" style="margin-bottom:0">
+                <label for="dest-ssh-kh">SSH known_hosts entry</label>
+                <input id="dest-ssh-kh" type="text" name="ssh_known_hosts" placeholder="Leave blank to pin automatically on first connect">
+                <p class="hint">Pins the server fingerprint for strict host-key checking.</p>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="field">
+          <label for="destination-repo-pass">Encryption password</label>
+          <input id="destination-repo-pass" type="password" name="repo_password" placeholder="Strong passphrase for Restic encryption" autocomplete="new-password" required>
+          <p class="hint">Required to encrypt new snapshots and restore later. Store a copy safely outside this server.</p>
+        </div>
+
+        <details class="modal-disclosure">
+          <summary>Retention policy <span class="muted" id="dest-retention-summary">· Keep 7 last, 7 daily, 4 weekly</span></summary>
+          <div class="modal-disclosure-body">
+            <div class="field-row">
+              <div class="field">
+                <label for="dest-keep-last">Keep last</label>
+                <input id="dest-keep-last" type="number" name="keep_last" value="7" min="1">
+              </div>
+              <div class="field">
+                <label for="dest-keep-daily">Keep daily</label>
+                <input id="dest-keep-daily" type="number" name="keep_daily" value="7" min="0">
+              </div>
+              <div class="field">
+                <label for="dest-keep-weekly">Keep weekly</label>
+                <input id="dest-keep-weekly" type="number" name="keep_weekly" value="4" min="0">
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary">Add destination</button>
+      </div>
+    </form>
+  </dialog>
   {{end}}
 </div>
 {{end}}

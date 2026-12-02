@@ -158,6 +158,8 @@ type instanceData struct {
 
 	Snapshots          []snapshots.Snapshot
 	Backups            []backups.Backup
+	BackupJobs         []models.Job
+	BackupJobsActive   bool
 	ResticDestinations []models.BackupDestination
 	ResticSnapshots    []models.ResticSnapshot
 	Domains            []domains.Record
@@ -280,20 +282,48 @@ type snapshotsData struct {
 
 type backupsData struct {
 	baseData
+	Tab                string
 	Backups            []backups.Backup
 	ResticDestinations []models.BackupDestination
 	ResticSnapshots    []models.ResticSnapshot
 	BackupJobs         []models.Job
 	BackupJobsActive   bool
+	ActiveJobCount     int
+	TotalBackups       int
+	FilterInstances    []string
+	FilterDestinations []string
 	S3Enabled          bool
 	S3Bucket           string
 	TotalBytes         int64
+}
+
+// backupsTab picks the visible Backups section; unknown values fall back to
+// "backups".
+func backupsTab(requested string) string {
+	switch requested {
+	case "backups", "jobs", "destinations":
+		return requested
+	default:
+		return "backups"
+	}
 }
 
 // backupJobsData is the context for the live backup-job card. The field names
 // match backupsData so the same partial renders in the full page and in the
 // HTMX refresh response.
 type backupJobsData struct {
+	BackupJobs       []models.Job
+	BackupJobsActive bool
+	ActiveJobCount   int
+	CSRF             string
+	User             *models.User
+}
+
+// instanceBackupJobsData is the context for the per-instance backup progress
+// card inside the instance Backups tab. Field names match instanceData so the
+// same partial renders in both the tab and the HTMX polling endpoint.
+type instanceBackupJobsData struct {
+	Inst             *instances.Instance
 	BackupJobs       []models.Job
 	BackupJobsActive bool
 	CSRF             string

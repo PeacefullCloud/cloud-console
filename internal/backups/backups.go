@@ -28,8 +28,10 @@ const (
 	JobCreate        = "backup.create"
 	JobExport        = "backup.export"
 	JobRestore       = "backup.restore"
+	JobDelete        = "backup.delete"
 	JobResticBackup  = "restic.backup"
 	JobResticRestore = "restic.restore"
+	JobResticDelete  = "restic.delete"
 	JobResticPrune   = "restic.prune"
 	JobResticCheck   = "restic.check"
 )
@@ -153,7 +155,7 @@ func (s *Service) List(ctx context.Context, instanceName string) ([]Backup, erro
 // InProgress reports whether a backup job (create, export or restore) is
 // currently queued or running for the given backup.
 func (s *Service) InProgress(instanceName, name string) bool {
-	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore)
+	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore, JobDelete)
 	if err != nil {
 		return false
 	}
@@ -174,7 +176,7 @@ func (s *Service) InProgress(instanceName, name string) bool {
 
 // markBusy flags every backup that currently has a job in flight.
 func (s *Service) markBusy(out []Backup) {
-	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore)
+	jobs, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobCreate, JobExport, JobRestore, JobDelete)
 	if err != nil {
 		return
 	}
@@ -301,6 +303,31 @@ func (s *Service) EnqueueRestore(username, instanceName, name string) (*models.J
 		return nil, err
 	}
 	return s.app.Jobs.Enqueue(s.ownerOf(instanceName), username, JobRestore, instanceName, string(payload))
+}
+
+// EnqueueDelete schedules removal of a backup archive on the background worker
+// so slow Incus or S3 deletes never block or time out an HTTP request.
+func (s *Service) EnqueueDelete(username, instanceName, name string) (*models.Job, error) {
+	if _, err := s.archivePath(instanceName, name); err != nil {
+		return nil, err
+	}
+	if s.InProgress(instanceName, name) {
+		return nil, fmt.Errorf("backup %s is still in progress — wait for it to finish", name)
+	}
+	payload, err := json.Marshal(backupPayload{Instance: instanceName, Name: name})
+	if err != nil {
+		return nil, err
+	}
+	return s.app.Jobs.Enqueue(s.ownerOf(instanceName), username, JobDelete, instanceName, string(payload))
+}
+
+func (s *Service) handleDelete(ctx context.Context, job *models.Job) error {
+	payload, err := decode(job)
+	if err != nil {
+		return err
+	}
+	s.app.Jobs.Progress(job.ID, 25, "Removing backup archive "+payload.Name)
+	return s.Delete(ctx, payload.Instance, payload.Name)
 }
 
 // Delete removes a backup archive from Incus, local disk and S3, then drops the
@@ -574,8 +601,10 @@ func (s *Service) RegisterJobHandlers() {
 	s.app.Jobs.Register(JobCreate, s.handleCreate)
 	s.app.Jobs.Register(JobExport, s.handleExport)
 	s.app.Jobs.Register(JobRestore, s.handleRestore)
+	s.app.Jobs.Register(JobDelete, s.handleDelete)
 	s.app.Jobs.Register(JobResticBackup, s.handleResticBackup)
 	s.app.Jobs.Register(JobResticRestore, s.handleResticRestore)
+	s.app.Jobs.Register(JobResticDelete, s.handleResticDelete)
 	s.app.Jobs.Register(JobResticPrune, s.handleResticPrune)
 	s.app.Jobs.Register(JobResticCheck, s.handleResticCheck)
 }

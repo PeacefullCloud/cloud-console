@@ -486,6 +486,10 @@ func (s *Server) instanceData(w http.ResponseWriter, r *http.Request, name, tab,
 		if snaps, serr := s.App.DB.ListResticSnapshotsForInstance(name); serr == nil {
 			data.ResticSnapshots = snaps
 		}
+		if bjobs, jerr := s.App.DB.ListBackupJobsForInstanceScoped(scopeFrom(r), name, 10); jerr == nil {
+			data.BackupJobs = bjobs
+			data.BackupJobsActive = hasActiveJob(bjobs)
+		}
 
 	case "domains", "networking":
 		list, err := s.Domains.ListForInstance(r.Context(), name)

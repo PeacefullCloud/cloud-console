@@ -40,7 +40,10 @@ const (
 
 // errResticNoRepo lets callers distinguish "we reached the storage but the
 // repository is empty" from a connectivity or authentication failure.
-var errResticNoRepo = errors.New("restic repository is not initialized")
+var (
+	errResticNoRepo = errors.New("restic repository is not initialized")
+	errResticLocked = errors.New("restic repository is locked by another operation")
+)
 
 type resticBackupPayload struct {
 	DestinationID int64  `json:"destination_id"`
@@ -499,7 +502,7 @@ func prepareSFTPOptsPinned(dest *models.BackupDestination, pinnedIP string) ([]s
 	if port != "" {
 		args = append(args, "-p", port)
 	}
-	args = append(args, "--", userHost, "-s", "sftp")
+	args = append(args, "-s", "--", userHost, "sftp")
 
 	return []string{"-o", "sftp.command=" + strings.Join(args, " ")}, extraEnv, khPath, cleanup, nil
 }
@@ -514,14 +517,16 @@ func mapResticError(err error, stderr string) error {
 		code = exitErr.ExitCode()
 	}
 	detail := strings.TrimSpace(stderr)
-	switch code {
-	case resticExitNoRepo:
+	// Restic 0.17+ uses distinct exit codes (10/11/12); restic 0.16 (e.g.
+	// Ubuntu 24.04) exits 1 with canonical diagnostic strings on stderr.
+	switch {
+	case code == resticExitNoRepo || strings.Contains(detail, "Is there a repository at the following location?"):
 		return errResticNoRepo
-	case resticExitLocked:
-		return fmt.Errorf("restic repository is locked by another operation")
-	case resticExitBadPass:
+	case code == resticExitLocked || strings.Contains(detail, "repository is already locked"):
+		return errResticLocked
+	case code == resticExitBadPass || strings.Contains(detail, "wrong password or no key found"):
 		return fmt.Errorf("incorrect restic repository password")
-	case resticExitPartial:
+	case code == resticExitPartial:
 		if detail != "" {
 			return fmt.Errorf("restic partial read error: %s", detail)
 		}
@@ -601,24 +606,40 @@ func (s *Service) runRestic(ctx context.Context, dest *models.BackupDestination,
 	}
 	defer cleanup()
 
-	fullArgs := append([]string{"--cache-dir", cacheDir}, transportOpts...)
-	fullArgs = append(fullArgs, args...)
+	runOnce := func(cmdArgs []string) ([]byte, error) {
+		fullArgs := append([]string{"--cache-dir", cacheDir}, transportOpts...)
+		fullArgs = append(fullArgs, cmdArgs...)
 
-	cmd := exec.CommandContext(ctx, s.resticExecutable(), fullArgs...)
-	cmd.Env = append(s.buildResticEnv(dest, instanceName), transportEnv...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		mapped := mapResticError(err, stderr.String())
-		if errors.Is(mapped, errResticNoRepo) {
-			// Repository is reachable over SSH even though uninitialized; pin host key.
-			s.persistLearnedKnownHosts(dest, khPath)
+		cmd := exec.CommandContext(ctx, s.resticExecutable(), fullArgs...)
+		cmd.Env = append(s.buildResticEnv(dest, instanceName), transportEnv...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			mapped := mapResticError(err, stderr.String())
+			if errors.Is(mapped, errResticNoRepo) {
+				// Repository is reachable over SSH even though uninitialized; pin host key.
+				s.persistLearnedKnownHosts(dest, khPath)
+			}
+			return stdout.Bytes(), mapped
 		}
-		return stdout.Bytes(), mapped
+		s.persistLearnedKnownHosts(dest, khPath)
+		return stdout.Bytes(), nil
 	}
-	s.persistLearnedKnownHosts(dest, khPath)
-	return stdout.Bytes(), nil
+
+	out, err := runOnce(args)
+	if errors.Is(err, errResticLocked) && len(args) > 0 && args[0] != "unlock" {
+		// A killed or restarted process can leave a stale lock in the repository.
+		// `restic unlock` (without --remove-all) only removes stale locks whose
+		// creator PID is dead or expired, preserving any live operation's lock.
+		if s.app != nil && s.app.Log != nil {
+			s.app.Log.Info("clearing stale restic lock and retrying", "dest", dest.Name, "instance", instanceName, "cmd", args[0])
+		}
+		if _, unlockErr := runOnce([]string{"unlock"}); unlockErr == nil {
+			out, err = runOnce(args)
+		}
+	}
+	return out, err
 }
 
 func (s *Service) ensureResticRepoInit(ctx context.Context, dest *models.BackupDestination, instanceName string) error {
@@ -837,6 +858,74 @@ func (s *Service) EnqueueResticCheck(username string, destinationID int64) (*mod
 		return nil, err
 	}
 	return s.app.Jobs.Enqueue(dest.UserID, username, JobResticCheck, "dest:"+dest.Name, string(payload))
+}
+
+type resticDeletePayload struct {
+	SnapshotRowID int64  `json:"snapshot_row_id"`
+	DestinationID int64  `json:"destination_id"`
+	SnapshotID    string `json:"snapshot_id"`
+	Instance      string `json:"instance"`
+}
+
+// EnqueueResticDelete schedules `restic forget <id> --prune` on the background
+// worker so slow remote prune operations never time out an HTTP request.
+func (s *Service) EnqueueResticDelete(username string, snapshotRowID int64) (*models.Job, error) {
+	snap, err := s.app.DB.GetResticSnapshot(snapshotRowID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	dest, err := s.app.DB.GetBackupDestination(snap.DestinationID)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	if active, err := s.app.DB.ListActiveJobsWithPayloadByKinds(JobResticDelete); err == nil {
+		for _, j := range active {
+			var p resticDeletePayload
+			if json.Unmarshal([]byte(j.Payload), &p) == nil && p.SnapshotRowID == snap.ID {
+				return nil, fmt.Errorf("snapshot %s is already being deleted", snap.SnapshotID)
+			}
+		}
+	}
+	payload, err := json.Marshal(resticDeletePayload{
+		SnapshotRowID: snap.ID,
+		DestinationID: dest.ID,
+		SnapshotID:    snap.SnapshotID,
+		Instance:      snap.InstanceName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ownerID := dest.UserID
+	if ownerID == 0 {
+		ownerID = s.ownerOf(snap.InstanceName)
+	}
+	return s.app.Jobs.Enqueue(ownerID, username, JobResticDelete, snap.InstanceName, string(payload))
+}
+
+func (s *Service) handleResticDelete(ctx context.Context, job *models.Job) error {
+	var p resticDeletePayload
+	if err := json.Unmarshal([]byte(job.Payload), &p); err != nil {
+		return err
+	}
+	snap, err := s.app.DB.GetResticSnapshot(p.SnapshotRowID)
+	if err != nil {
+		// Already removed from the catalog.
+		return nil
+	}
+	dest, err := s.app.DB.GetBackupDestination(snap.DestinationID)
+	if err != nil {
+		return err
+	}
+	s.app.Jobs.Progress(job.ID, 15, "Connecting to "+dest.Name)
+	sourceInstance := snapshotSourceInstance(snap)
+	s.app.Jobs.Progress(job.ID, 35, "Removing snapshot "+snap.SnapshotID+" and pruning "+dest.Name)
+	if _, err := s.runRestic(ctx, dest, sourceInstance, "forget", snap.SnapshotID, "--prune", "--json"); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "no matching id found") {
+			return err
+		}
+	}
+	s.app.Jobs.Progress(job.ID, 90, "Updating backup catalog")
+	return s.app.DB.DeleteResticSnapshot(snap.ID)
 }
 
 // DeleteResticSnapshot removes one snapshot from the Restic repo (`restic forget --prune`)

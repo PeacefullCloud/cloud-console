@@ -250,6 +250,7 @@ func (r *Renderer) funcMap() template.FuncMap {
 		"dict":            dict,
 		"safeURL":         func(s string) template.URL { return template.URL(s) },
 		"publicDetail":    publicDetail,
+		"hasPrefix":       strings.HasPrefix,
 		// canWrite/canAdmin gate mutating UI by role. They accept a
 		// *models.User, a role string, or anything else (unknown and
 		// missing values deny access, so viewers never see admin UI).
@@ -457,10 +458,14 @@ func jobTitle(kind string) string {
 		return "Export backup"
 	case "backup.restore":
 		return "Restore backup"
+	case "backup.delete":
+		return "Delete backup"
 	case "restic.backup":
 		return "Restic backup"
 	case "restic.restore":
 		return "Restic restore"
+	case "restic.delete":
+		return "Delete off-site backup"
 	case "restic.check":
 		return "Verify destination"
 	case "restic.prune":

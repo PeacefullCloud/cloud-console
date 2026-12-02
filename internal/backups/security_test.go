@@ -2,6 +2,8 @@ package backups
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -117,6 +119,9 @@ func TestSFTPHostKeyPinningAndTOFU(t *testing.T) {
 	}
 	if !strings.Contains(joined, "Hostname=203.0.113.10") || !strings.Contains(joined, "HostKeyAlias=box.example.com") {
 		t.Fatalf("expected DNS-rebinding IP pin in opts: %s", joined)
+	}
+	if !strings.HasSuffix(joined, "-s -- u1@box.example.com sftp") {
+		t.Fatalf("expected -s before -- and user@host so ssh invokes sftp subsystem: %s", joined)
 	}
 
 	// Simulate ssh recording a host key on first connection and verify TOFU persistence.
@@ -235,5 +240,78 @@ func TestS3ValidatingProxyBlocksDNSRebinding(t *testing.T) {
 	joined := strings.Join(env, "\n")
 	if !strings.Contains(joined, "HTTPS_PROXY=http://127.0.0.1:") || !strings.Contains(joined, "NO_PROXY=") {
 		t.Fatalf("prepareResticTransport S3 env missing proxy settings: %v", env)
+	}
+}
+func TestMapResticErrorCompatWithRestic016(t *testing.T) {
+	baseErr := errors.New("exit status 1")
+	noRepoStderr := "subprocess ssh: Warning: Permanently added 'box.example.com' (ED25519) to the list of known hosts.\nFatal: unable to open config file: Lstat: file does not exist\nIs there a repository at the following location?\nsftp://u@box.example.com:23/bak/__verify__"
+	if got := mapResticError(baseErr, noRepoStderr); !errors.Is(got, errResticNoRepo) {
+		t.Fatalf("mapResticError(no repo) = %v, want errResticNoRepo", got)
+	}
+	if got := mapResticError(baseErr, "Fatal: wrong password or no key found"); !strings.Contains(got.Error(), "incorrect restic repository password") {
+		t.Fatalf("mapResticError(bad pass) = %v", got)
+	}
+	if got := mapResticError(baseErr, "Fatal: unable to create lock in backend: repository is already locked exclusively"); !errors.Is(got, errResticLocked) {
+		t.Fatalf("mapResticError(locked) = %v, want errResticLocked", got)
+	}
+}
+
+func TestResticAutoUnlocksStaleLock(t *testing.T) {
+	dir := t.TempDir()
+	lockFlag := filepath.Join(dir, "locked")
+	if err := os.WriteFile(lockFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeRestic := filepath.Join(dir, "fake-restic")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "unlock" ]; then
+    rm -f "` + lockFlag + `"
+    exit 0
+  fi
+done
+if [ -f "` + lockFlag + `" ]; then
+  echo "unable to create lock in backend: repository is already locked by PID 9999" >&2
+  exit 11
+fi
+echo "[]"
+exit 0
+`
+	if err := os.WriteFile(fakeRestic, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	db, err := database.Open(filepath.Join(dir, "test.db"), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	admin, err := db.CreateUser("admin", "pw", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &core.App{
+		Cfg: &config.Config{DataDir: dir},
+		DB:  db,
+		Log: log,
+	}
+	svc := New(app)
+	svc.SetResticBinary(fakeRestic)
+
+	dest := &models.BackupDestination{
+		ID:           1,
+		UserID:       admin.ID,
+		Name:         "LocalTest",
+		Kind:         "local",
+		RepoURL:      filepath.Join(dir, "repo"),
+		RepoPassword: "secret",
+	}
+	out, err := svc.runRestic(context.Background(), dest, "vm1", "forget", "abc12345", "--prune", "--json")
+	if err != nil {
+		t.Fatalf("expected stale lock to auto-unlock and retry cleanly, got err=%v", err)
+	}
+	if strings.TrimSpace(string(out)) != "[]" {
+		t.Errorf("unexpected output = %q", string(out))
 	}
 }

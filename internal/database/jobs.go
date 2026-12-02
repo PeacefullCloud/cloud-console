@@ -193,6 +193,36 @@ func (d *DB) ListActiveJobsScoped(scope models.Scope) ([]models.Job, error) {
 	return d.queryJobs(`WHERE owner_id = ? AND status IN ('queued', 'running') ORDER BY created_at`, scope.UserID)
 }
 
+// ListBackupJobsForInstanceScoped returns backup-related jobs for a single
+// instance visible to the scope, active first and then newest first.
+func (d *DB) ListBackupJobsForInstanceScoped(scope models.Scope, instanceName string, limit int) ([]models.Job, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 10
+	}
+	where := `(kind LIKE 'backup.%' OR kind LIKE 'restic.%') AND target = ?`
+	args := []any{instanceName}
+	if !scope.All() {
+		where += ` AND owner_id = ?`
+		args = append(args, scope.UserID)
+	}
+	args = append(args, limit)
+	clause := `WHERE ` + where + `
+		ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END,
+		         created_at DESC LIMIT ?`
+	return d.queryJobs(clause, args...)
+}
+
+// ListActiveNonBackupJobsScoped returns queued or running non-backup jobs the
+// scope may see. Backup and Restic jobs are tracked on the Backups page and
+// inside each instance's Backups tab so mass backups do not clutter /instances.
+func (d *DB) ListActiveNonBackupJobsScoped(scope models.Scope) ([]models.Job, error) {
+	where := `status IN ('queued', 'running') AND kind NOT LIKE 'backup.%' AND kind NOT LIKE 'restic.%'`
+	if scope.All() {
+		return d.queryJobs(`WHERE ` + where + ` ORDER BY created_at`)
+	}
+	return d.queryJobs(`WHERE owner_id = ? AND `+where+` ORDER BY created_at`, scope.UserID)
+}
+
 // CountActiveJobsByOwner counts a user's queued or running jobs.
 func (d *DB) CountActiveJobsByOwner(ownerID int64) (int, error) {
 	var n int
