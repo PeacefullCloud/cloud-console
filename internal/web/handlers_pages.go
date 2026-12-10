@@ -500,11 +500,31 @@ func (s *Server) handleNetworking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pubIP := publicIPFor(s.App, r)
+	allForwards := s.portForwards(r.Context(), "")
+	var visibleForwards []portForwardView
+	if checkAdminAccess(r) == nil {
+		visibleForwards = allForwards
+	} else {
+		allowed := make(map[string]bool, len(list))
+		for _, inst := range list {
+			allowed[inst.Name] = true
+		}
+		for _, pf := range allForwards {
+			if allowed[pf.InstanceName] {
+				visibleForwards = append(visibleForwards, pf)
+			}
+		}
+	}
+
 	data := networkingData{
-		baseData:     s.newBase(w, r, "networking", "Networking"),
-		Networks:     networks,
-		Instances:    list,
-		CaddyEnabled: s.Domains.CaddyEnabled(),
+		baseData:      s.newBase(w, r, "networking", "Networking"),
+		Networks:      networks,
+		Instances:     list,
+		PortForwards:  visibleForwards,
+		OccupiedPorts: s.Instances.ListOccupiedPorts(r.Context(), pubIP),
+		PublicIP:      pubIP,
+		CaddyEnabled:  s.Domains.CaddyEnabled(),
 	}
 	if checkAdminAccess(r) == nil {
 		data.CaddyPath = s.App.Cfg.CaddyConfigPath
@@ -516,6 +536,104 @@ func (s *Server) handleNetworking(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "networking", http.StatusOK, data)
+}
+
+func (s *Server) handleNetworkingPortForwardAdd(w http.ResponseWriter, r *http.Request) {
+	username := usernameOf(userFrom(r))
+	instanceName := strings.TrimSpace(r.FormValue("instance_name"))
+	proto := strings.ToLower(strings.TrimSpace(r.FormValue("protocol")))
+	if proto == "" {
+		proto = "tcp"
+	}
+	listenPort := strings.TrimSpace(r.FormValue("listen_port"))
+	targetPort := strings.TrimSpace(r.FormValue("target_port"))
+	description := strings.TrimSpace(r.FormValue("description"))
+
+	err := checkWriteAccess(r)
+	if err == nil && instanceName == "" {
+		err = errors.New("choose an instance")
+	}
+	if err == nil {
+		ctx, cancel := operationContext(r)
+		defer cancel()
+		if !s.canAccessInstance(r, instanceName) {
+			err = instances.ErrNotFound
+		} else {
+			err = s.Instances.AddPortForward(ctx, instanceName, proto, listenPort, targetPort, description)
+		}
+	}
+	if targetPort == "" {
+		targetPort = listenPort
+	}
+	detail := strings.ToUpper(proto) + " " + listenPort + " -> " + targetPort
+	s.App.Activity.Record(username, "Add port forward", instanceName, detail, err)
+	s.finish(w, r, "/networking", err, "Forwarded "+detail+" to "+instanceName+".")
+}
+
+func (s *Server) handleNetworkingPortForwardDelete(w http.ResponseWriter, r *http.Request) {
+	username := usernameOf(userFrom(r))
+	id := strings.TrimSpace(r.FormValue("id"))
+	instanceName := strings.TrimSpace(r.FormValue("instance_name"))
+
+	err := checkWriteAccess(r)
+	if err == nil {
+		ctx, cancel := operationContext(r)
+		defer cancel()
+		if checkAdminAccess(r) != nil {
+			if instanceName == "" || !s.canAccessInstance(r, instanceName) {
+				err = instances.ErrNotFound
+			}
+		}
+		if err == nil {
+			err = s.Instances.RemovePortForward(ctx, instanceName, id)
+		}
+	}
+	s.App.Activity.Record(username, "Remove port forward", instanceName, id, err)
+	s.finish(w, r, "/networking", err, "Removed port forward.")
+}
+
+func (s *Server) canAccessInstance(r *http.Request, name string) bool {
+	if checkAdminAccess(r) == nil {
+		return true
+	}
+	list, err := s.Instances.List(r.Context(), scopeFrom(r))
+	if err != nil {
+		return false
+	}
+	for _, inst := range list {
+		if inst.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleLaunchScript(w http.ResponseWriter, r *http.Request) {
+	data := launchScriptData{
+		baseData: s.newBase(w, r, "launch-script", "Default launch script"),
+		Config:   s.Instances.GetDefaultLaunchScript(),
+	}
+	s.render(w, r, "launch_script", http.StatusOK, data)
+}
+
+func (s *Server) handleLaunchScriptSave(w http.ResponseWriter, r *http.Request) {
+	username := usernameOf(userFrom(r))
+	err := checkAdminAccess(r)
+	cfg := instances.DefaultLaunchScript{
+		Enabled:      r.FormValue("enabled") == "1",
+		Scope:        strings.TrimSpace(r.FormValue("scope")),
+		RunOnRebuild: r.FormValue("run_on_rebuild") == "1",
+		Script:       r.FormValue("script"),
+	}
+	if err == nil {
+		err = s.Instances.SaveDefaultLaunchScript(cfg)
+	}
+	detail := "disabled"
+	if cfg.Enabled {
+		detail = "enabled (" + cfg.Scope + ")"
+	}
+	s.App.Activity.Record(username, "Update default launch script", "console", detail, err)
+	s.finish(w, r, "/launch-script", err, "Saved default launch script.")
 }
 
 func (s *Server) handleDedicatedIPAdd(w http.ResponseWriter, r *http.Request) {

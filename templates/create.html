@@ -240,6 +240,20 @@
             <p class="hint">Leave empty for key-only access, which is more secure. Set one only if you also want password login. The web console does not need it.</p>
           </div>
 
+          {{if and .DefaultLaunchScript.Enabled .DefaultLaunchScript.Script}}
+          <div class="field mt-16">
+            <input type="hidden" name="default_launch_script_present" value="1">
+            <label class="row-tight" style="cursor:pointer;font-weight:500">
+              <input type="checkbox" name="use_default_launch_script" value="1" checked>
+              Run default launch script
+              <span class="pill pill-ok" style="margin-left:4px">
+                {{if eq .DefaultLaunchScript.Scope "virtual-machine"}}VMs only{{else if eq .DefaultLaunchScript.Scope "container"}}Containers only{{else}}All instances{{end}}
+              </span>
+            </label>
+            <p class="hint">Uncheck to skip the console's <a href="/launch-script">default launch script</a> for this instance.</p>
+          </div>
+          {{end}}
+
           <details class="disclosure mt-16" {{if .Form.LaunchScript}}open{{end}}>
             <summary>Launch script / Cloud-Init (optional)</summary>
             <div class="disclosure-body">
@@ -247,7 +261,7 @@
                 <label for="launch_script">First-boot script or #cloud-config</label>
                 <textarea id="launch_script" name="launch_script" rows="5" class="mono" spellcheck="false"
                           placeholder="#!/bin/sh&#10;apt-get update &amp;&amp; apt-get install -y curl">{{.Form.LaunchScript}}</textarea>
-                <p class="hint">Runs automatically as root on first boot. Output is logged to <span class="mono">/var/log/cloud-console-launch.log</span> inside the instance.</p>
+                <p class="hint">Runs automatically as root on first boot (after the default launch script, if enabled). Output is logged to <span class="mono">/var/log/cloud-console-launch.log</span> inside the instance.</p>
               </div>
             </div>
           </details>

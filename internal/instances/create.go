@@ -63,7 +63,8 @@ type CreateRequest struct {
 	SSHKey       string
 
 	// Optional first-boot launch script (shell script or #cloud-config).
-	LaunchScript string
+	LaunchScript            string
+	SkipDefaultLaunchScript bool
 
 	OwnerID   int64
 	OwnerName string
@@ -231,9 +232,15 @@ func (s *Service) handleCreate(ctx context.Context, job *models.Job) error {
 		// Application images run a full stack inside the container.
 		post.Config["security.nesting"] = "true"
 	}
-	if req.LaunchScript != "" {
-		post.Config["cloud-init.user-data"] = req.LaunchScript
-		post.Config["user.user-data"] = req.LaunchScript
+	defaultLaunch := s.GetDefaultLaunchScript()
+	var defaultScript string
+	if !req.SkipDefaultLaunchScript && defaultLaunch.AppliesTo(req.Kind) {
+		defaultScript = strings.TrimSpace(defaultLaunch.Script)
+	}
+	customScript := strings.TrimSpace(req.LaunchScript)
+	if cloudInitData := pickCloudInitUserData(defaultScript, customScript); cloudInitData != "" {
+		post.Config["cloud-init.user-data"] = cloudInitData
+		post.Config["user.user-data"] = cloudInitData
 	}
 
 	root := map[string]string{"type": "disk", "path": "/"}
@@ -293,11 +300,29 @@ func (s *Service) handleCreate(ctx context.Context, job *models.Job) error {
 		consoleDone <- s.EnsureConsoleUser(ctx, req.Name, req.SSHKey, s.app.Cfg.TerminalLoginUser)
 	}()
 
+	runDefaultShell := defaultScript != "" && !strings.HasPrefix(defaultScript, "#cloud-config")
+	runCustomShell := customScript != "" && !strings.HasPrefix(customScript, "#cloud-config")
 	var launchDone chan error
-	if req.LaunchScript != "" && !strings.HasPrefix(strings.TrimSpace(req.LaunchScript), "#cloud-config") {
+	if runDefaultShell || runCustomShell {
 		launchDone = make(chan error, 1)
 		go func() {
-			launchDone <- s.runLaunchScript(ctx, req.Name, req.LaunchScript)
+			if runDefaultShell {
+				if err := s.runLaunchScriptTo(ctx, req.Name, defaultScript,
+					"/var/lib/cloud-console-default-launch.sh",
+					"/var/log/cloud-console-default-launch.log"); err != nil {
+					launchDone <- fmt.Errorf("default launch script: %w", err)
+					return
+				}
+			}
+			if runCustomShell {
+				if err := s.runLaunchScriptTo(ctx, req.Name, customScript,
+					"/var/lib/cloud-console-launch.sh",
+					"/var/log/cloud-console-launch.log"); err != nil {
+					launchDone <- err
+					return
+				}
+			}
+			launchDone <- nil
 		}()
 	}
 
@@ -389,9 +414,27 @@ func (s *Service) handleCreate(ctx context.Context, job *models.Job) error {
 	return nil
 }
 
-// runLaunchScript writes and executes a user-supplied shell launch script
-// inside the instance, logging output to /var/log/cloud-console-launch.log.
-func (s *Service) runLaunchScript(ctx context.Context, name, script string) error {
+// pickCloudInitUserData chooses cloud-init user-data when a custom or default
+// launch script is provided. Per-instance script takes priority when both are
+// #cloud-config; otherwise whichever is #cloud-config wins.
+func pickCloudInitUserData(defaultScript, customScript string) string {
+	customIsCI := strings.HasPrefix(customScript, "#cloud-config")
+	defaultIsCI := strings.HasPrefix(defaultScript, "#cloud-config")
+	if customIsCI {
+		return customScript
+	}
+	if defaultIsCI {
+		return defaultScript
+	}
+	if customScript != "" {
+		return customScript
+	}
+	return defaultScript
+}
+
+// runLaunchScriptTo writes and executes a shell launch script inside the
+// instance, logging output to logPath.
+func (s *Service) runLaunchScriptTo(ctx context.Context, name, script, scriptPath, logPath string) error {
 	script = strings.ReplaceAll(strings.TrimSpace(script), "\r\n", "\n")
 	if script == "" || strings.HasPrefix(script, "#cloud-config") {
 		return nil
@@ -400,12 +443,11 @@ func (s *Service) runLaunchScript(ctx context.Context, name, script string) erro
 		script = "#!/bin/sh\nset -e\n" + script
 	}
 	script += "\n"
-	const scriptPath = "/var/lib/cloud-console-launch.sh"
 	if err := s.app.Incus.PushFile(ctx, name, scriptPath, script, 0, 0, os.FileMode(0o700)); err != nil {
 		return err
 	}
 	_, err := s.app.Incus.Exec(ctx, name, "", "/bin/sh", "-c",
-		scriptPath+" >/var/log/cloud-console-launch.log 2>&1")
+		scriptPath+" >"+logPath+" 2>&1")
 	return err
 }
 
@@ -516,17 +558,41 @@ func (s *Service) handleRebuild(ctx context.Context, job *models.Job) error {
 		consoleDone <- s.EnsureConsoleUser(ctx, payload.Name, sshKey, s.app.Cfg.TerminalLoginUser)
 	}()
 
+	var rebuildLaunchDone chan error
+	if defaultLaunch := s.GetDefaultLaunchScript(); defaultLaunch.RunOnRebuild {
+		kind := KindContainer
+		if inst, err := s.app.Incus.Instance(payload.Name); err == nil && inst != nil {
+			kind = incus.InstanceKind(*inst)
+		}
+		script := strings.TrimSpace(defaultLaunch.Script)
+		if defaultLaunch.AppliesTo(kind) && !strings.HasPrefix(script, "#cloud-config") {
+			rebuildLaunchDone = make(chan error, 1)
+			go func() {
+				rebuildLaunchDone <- s.runLaunchScriptTo(ctx, payload.Name, script,
+					"/var/lib/cloud-console-default-launch.sh",
+					"/var/log/cloud-console-default-launch.log")
+			}()
+		}
+	}
+
 	s.app.Jobs.Progress(job.ID, 80, "Waiting for the instance to come back")
 	if _, err := s.WaitForIP(ctx, payload.Name, 90*time.Second); err != nil {
 		s.app.Log.Warn("rebuild: instance has no address yet", "instance", payload.Name, "err", err)
 	}
 	s.syncDedicatedIPs(ctx, payload.Name)
+	s.syncPortForwards(ctx, payload.Name)
 
 	if err := <-sshDone; err != nil {
 		s.app.Log.Warn("rebuild: ssh provisioning incomplete", "instance", payload.Name, "err", err)
 	}
 	if err := <-consoleDone; err != nil {
 		s.app.Log.Warn("rebuild: console user provisioning incomplete", "instance", payload.Name, "err", err)
+	}
+	if rebuildLaunchDone != nil {
+		if err := <-rebuildLaunchDone; err != nil {
+			s.app.Log.Warn("rebuild: default launch script failed", "instance", payload.Name, "err", err)
+			s.app.Jobs.Progress(job.ID, 95, "Default launch script failed: "+err.Error())
+		}
 	}
 
 	s.notifyChanged(ctx, payload.Name)
@@ -619,6 +685,7 @@ func (s *Service) Delete(ctx context.Context, name string) error {
 		s.archives.InstanceDeleted(ctx, name)
 	}
 	s.releaseDedicatedIPs(ctx, name)
+	s.releasePortForwards(ctx, name)
 	s.app.DB.DeleteDomainsForInstance(name)
 	s.app.DB.DeleteSnapshotsForInstance(name)
 	s.app.DB.DeleteBackupsForInstance(name)
@@ -655,6 +722,7 @@ func (s *Service) Rename(ctx context.Context, oldName, newName string) error {
 		s.app.Log.Warn("could not move console metadata on rename", "from", oldName, "to", newName, "err", err)
 	}
 	s.renameDedicatedIPs(ctx, oldName, newName)
+	s.renamePortForwards(ctx, oldName, newName)
 	if s.archives != nil {
 		s.archives.InstanceRenamed(oldName, newName)
 	}
@@ -962,78 +1030,6 @@ func (s *Service) DetachVolume(ctx context.Context, instanceName, devName string
 	return nil
 }
 
-// Port range allowed for per-instance TCP/UDP proxy port forwards.
-const (
-	MinForwardListenPort = 10000
-	MaxForwardListenPort = 60000
-)
-
-// AddPortForward exposes a guest TCP/UDP port on a host port via an Incus
-// proxy device.
-func (s *Service) AddPortForward(ctx context.Context, instanceName, proto string, listenPort, targetPort int) error {
-	if s.hasActiveJob(instanceName) {
-		return ErrBusy
-	}
-	proto = strings.ToLower(strings.TrimSpace(proto))
-	if proto != "tcp" && proto != "udp" {
-		return fmt.Errorf("%w: protocol must be tcp or udp", ErrInvalidSpec)
-	}
-	if listenPort < MinForwardListenPort || listenPort > MaxForwardListenPort {
-		return fmt.Errorf("%w: external port must be between %d and %d", ErrInvalidSpec, MinForwardListenPort, MaxForwardListenPort)
-	}
-	if targetPort < 1 || targetPort > 65535 {
-		return fmt.Errorf("%w: instance port must be between 1 and 65535", ErrInvalidSpec)
-	}
-
-	inst, err := s.app.Incus.Instance(instanceName)
-	if err != nil {
-		if incus.IsNotFound(err) {
-			return ErrNotFound
-		}
-		return err
-	}
-
-	listenSpec := fmt.Sprintf("%s:0.0.0.0:%d", proto, listenPort)
-	if all, lerr := s.app.Incus.Instances(ctx); lerr == nil {
-		for _, other := range all {
-			for _, dev := range other.ExpandedDevices {
-				if dev["type"] == "proxy" && strings.EqualFold(dev["listen"], listenSpec) {
-					return fmt.Errorf("%w: %s port %d is already forwarded", ErrInvalidSpec, strings.ToUpper(proto), listenPort)
-				}
-			}
-		}
-	}
-
-	devName := fmt.Sprintf("port-%s-%d", proto, listenPort)
-	put := cloneInstancePut(inst)
-	put.Devices[devName] = map[string]string{
-		"type":    "proxy",
-		"listen":  listenSpec,
-		"connect": fmt.Sprintf("%s:127.0.0.1:%d", proto, targetPort),
-	}
-	return s.app.Incus.UpdateInstance(ctx, instanceName, put)
-}
-
-// RemovePortForward removes a TCP/UDP proxy port forward from an instance.
-func (s *Service) RemovePortForward(ctx context.Context, instanceName, devName string) error {
-	if s.hasActiveJob(instanceName) {
-		return ErrBusy
-	}
-	inst, err := s.app.Incus.Instance(instanceName)
-	if err != nil {
-		if incus.IsNotFound(err) {
-			return ErrNotFound
-		}
-		return err
-	}
-	dev, ok := inst.Devices[devName]
-	if !ok || dev["type"] != "proxy" {
-		return fmt.Errorf("%w: port forward %q was not found", ErrInvalidSpec, devName)
-	}
-	put := cloneInstancePut(inst)
-	delete(put.Devices, devName)
-	return s.app.Incus.UpdateInstance(ctx, instanceName, put)
-}
 
 func cloneInstancePut(inst *incusapi.Instance) incusapi.InstancePut {
 	put := incusapi.InstancePut{

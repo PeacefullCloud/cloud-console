@@ -546,3 +546,40 @@ func TestBackupBusyHidesActions(t *testing.T) {
 		t.Error("a busy backup should show its in-progress state")
 	}
 }
+
+func TestMemoryDisplayUsesPreciseBytes(t *testing.T) {
+	renderer := newTestRenderer(t)
+	inst := sampleInstance()
+	inst.MemUsed = 2448 << 20 // ~2.39 GiB
+	inst.MemoryBytes = 4 << 30
+	cpuSeries, memSeries := sampleSeries()
+	data := instanceData{
+		baseData:       sampleBase(),
+		Inst:           &inst,
+		Tab:            "overview",
+		Tabs:           instanceTabs(),
+		Window:         "hour",
+		WindowLabel:    "hour",
+		Windows:        windowOptions("hour"),
+		SampleInterval: 60,
+		CPUSeries:      cpuSeries,
+		MemSeries:      memSeries,
+	}
+
+	var overview bytes.Buffer
+	if err := renderer.ExecutePartial(&overview, "instance", "tab_overview", data); err != nil {
+		t.Fatalf("render tab_overview: %v", err)
+	}
+	if !strings.Contains(overview.String(), "2.4 GiB") {
+		t.Errorf("tab_overview did not render precise MemUsed (2.4 GiB): %s", overview.String())
+	}
+
+	var metrics bytes.Buffer
+	if err := renderer.ExecutePartial(&metrics, "instance", "tab_metrics", data); err != nil {
+		t.Fatalf("render tab_metrics: %v", err)
+	}
+	if !strings.Contains(metrics.String(), "2.4 GiB used") {
+		t.Errorf("tab_metrics did not render precise MemUsed (2.4 GiB used): %s", metrics.String())
+	}
+}
+

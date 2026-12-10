@@ -83,6 +83,9 @@ type createData struct {
 	// SSHKeys lists the saved keys available to the instance owner. Admins
 	// see keys of the owner selected in the "Create on behalf of" field.
 	SSHKeys []keyOption
+
+	// DefaultLaunchScript is the console-wide default launch script config.
+	DefaultLaunchScript instances.DefaultLaunchScript
 }
 
 // keyOption is one saved public key in the create wizard's selector.
@@ -167,6 +170,7 @@ type instanceData struct {
 	Disks              []diskView
 	Networks           []networkView
 	PortForwards       []portForwardView
+	OccupiedPorts      []instances.OccupiedPort
 	Images             []incus.Image
 	Sizes              []Size
 
@@ -201,10 +205,16 @@ type diskView struct {
 }
 
 type portForwardView struct {
-	Name       string
-	Protocol   string
-	ListenPort int
-	TargetPort int
+	ID           string
+	Name         string
+	Source       string
+	ListenIP     string
+	Protocol     string
+	ListenPort   string
+	TargetPort   string
+	TargetIP     string
+	InstanceName string
+	Description  string
 }
 
 type networkView struct {
@@ -370,12 +380,20 @@ type networkInfo struct {
 
 type networkingData struct {
 	baseData
-	Networks     []networkInfo
-	Instances    []instances.Instance
-	DedicatedIPs []models.DedicatedIP
-	CaddyEnabled bool
-	CaddyPath    string
-	CaddyAdmin   string
+	Networks      []networkInfo
+	Instances     []instances.Instance
+	DedicatedIPs  []models.DedicatedIP
+	PortForwards  []portForwardView
+	OccupiedPorts []instances.OccupiedPort
+	PublicIP      string
+	CaddyEnabled  bool
+	CaddyPath     string
+	CaddyAdmin    string
+}
+
+type launchScriptData struct {
+	baseData
+	Config instances.DefaultLaunchScript
 }
 
 type activityData struct {

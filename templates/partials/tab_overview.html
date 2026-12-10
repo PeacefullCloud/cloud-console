@@ -25,7 +25,7 @@
         <div class="usage-tile">
           <div class="usage-head">
             <span class="usage-label">Memory</span>
-            <span class="usage-value">{{gb $inst.MemUsed}} <span class="muted">/ {{gb $inst.MemoryBytes}}</span></span>
+            <span class="usage-value">{{bytes $inst.MemUsed}} <span class="muted">/ {{gb $inst.MemoryBytes}}</span></span>
           </div>
           <div class="usage-bar {{usageClass $mem}}"><span style="width: {{pct $mem}}%"></span></div>
         </div>

@@ -33,9 +33,9 @@
   <div class="chart-head">
     <div class="grow">
       <div class="chart-title">Memory utilization</div>
-      <span class="chart-legend">Share of the memory limit in use</span>
+      <span class="chart-legend">Active memory in use (excluding OS page cache)</span>
     </div>
-    <span class="pill pill-info">{{gb $inst.MemUsed}} used</span>
+    <span class="pill pill-info">{{bytes $inst.MemUsed}} used</span>
   </div>
   {{if .MemSeries.HasData}}
   <div class="chart-body">

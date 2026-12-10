@@ -56,7 +56,8 @@ type Service struct {
 
 	imageLabels imageLabelCache
 
-	createMu sync.Mutex
+	createMu      sync.Mutex
+	portForwardMu sync.Mutex
 }
 
 // New creates the instance service.

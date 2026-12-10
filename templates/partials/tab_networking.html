@@ -128,25 +128,28 @@
 <div class="card">
   <div class="card-head">
     <div class="grow">
-      <div class="card-title">Firewall &amp; port forwarding</div>
-      <p class="card-sub">Inbound ports are blocked by default except HTTP/HTTPS domains above. Expose specific TCP or UDP ports here.</p>
+      <div class="card-title">Port forwarding</div>
+      <p class="card-sub">Map host TCP/UDP ports or ranges (e.g. <span class="mono">21</span>, <span class="mono">56 → 21</span>, <span class="mono">50000-50019</span>) to this instance via Incus network forwards. Persists across server restarts.</p>
     </div>
+    <a class="btn btn-sm" href="/networking">All port forwards</a>
   </div>
 
   {{if .PortForwards}}
   <div class="table-wrap">
     <table class="table">
-      <thead><tr><th>Protocol</th><th>External port</th><th>Instance port</th><th>Rule</th><th></th></tr></thead>
+      <thead><tr><th>Protocol</th><th>Host port</th><th>Instance target</th><th>Label</th><th></th></tr></thead>
       <tbody>
         {{range .PortForwards}}
         <tr>
           <td><span class="pill">{{.Protocol}}</span></td>
-          <td class="mono">{{if $.PublicIP}}{{$.PublicIP}}:{{end}}{{.ListenPort}}</td>
-          <td class="mono">127.0.0.1:{{.TargetPort}}</td>
-          <td class="muted">{{.Name}}</td>
+          <td class="mono strong">{{if .ListenIP}}{{.ListenIP}}:{{else if $.PublicIP}}{{$.PublicIP}}:{{end}}{{.ListenPort}}</td>
+          <td class="mono">{{if .TargetIP}}{{.TargetIP}}{{else}}127.0.0.1{{end}}:{{.TargetPort}}</td>
+          <td class="muted">{{if .Description}}{{.Description}}{{else}}—{{end}}</td>
           <td class="right">
             {{if canWrite $.User}}
-            <form method="POST" action="/instances/{{$inst.Name}}/ports/{{.Name}}/delete" style="display:inline">
+            <form method="POST" action="/instances/{{$inst.Name}}/ports/delete" style="display:inline">
+              <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+              <input type="hidden" name="id" value="{{.ID}}">
               <button class="btn btn-sm btn-danger" type="submit" data-confirm="Remove port forward {{.Protocol}} {{.ListenPort}} → {{.TargetPort}}?">Remove</button>
             </form>
             {{end}}
@@ -157,12 +160,13 @@
     </table>
   </div>
   {{else}}
-  <p class="muted small" style="margin:0">No custom TCP/UDP ports are exposed on the host.</p>
+  <p class="muted small" style="margin:0">No custom TCP/UDP ports are forwarded to this instance.</p>
   {{end}}
 
   {{if canWrite .User}}
   <form method="POST" action="/instances/{{$inst.Name}}/ports" class="mt-24">
-    <div class="label">Expose a port</div>
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="label">Expose a port or range</div>
     <div class="field-row">
       <div class="field">
         <label for="protocol">Protocol</label>
@@ -172,16 +176,43 @@
         </select>
       </div>
       <div class="field">
-        <label for="listen_port">External host port (10000–60000)</label>
-        <input id="listen_port" name="listen_port" type="number" min="10000" max="60000" placeholder="22022" required>
+        <label for="listen_port">Host port / range (1–65535)</label>
+        <input id="listen_port" name="listen_port" type="text" class="mono" placeholder="21 or 50000-50019" required>
       </div>
       <div class="field">
-        <label for="target_port">Instance port (1–65535)</label>
-        <input id="target_port" name="target_port" type="number" min="1" max="65535" placeholder="22" required>
+        <label for="target_port">Instance port / range</label>
+        <input id="target_port" name="target_port" type="text" class="mono" placeholder="21 (default: same)">
+      </div>
+      <div class="field">
+        <label for="port_desc">Label (optional)</label>
+        <input id="port_desc" name="description" type="text" maxlength="64" placeholder="FTP">
       </div>
     </div>
     <button class="btn btn-primary btn-sm mt-8" type="submit">Add port forward</button>
   </form>
+  {{end}}
+
+  {{if .OccupiedPorts}}
+  <details class="disclosure mt-16">
+    <summary>Occupied &amp; reserved host ports ({{len .OccupiedPorts}})</summary>
+    <div class="disclosure-body">
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Protocol</th><th>Port / range</th><th>Source</th><th>Used by</th></tr></thead>
+          <tbody>
+            {{range .OccupiedPorts}}
+            <tr>
+              <td><span class="pill">{{.Protocol}}</span></td>
+              <td class="mono">{{.Port}}</td>
+              <td class="muted small">{{.Source}}</td>
+              <td class="muted small">{{.Detail}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </details>
   {{end}}
 </div>
 {{end}}

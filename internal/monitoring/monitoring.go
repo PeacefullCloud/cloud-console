@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,11 +47,14 @@ func WindowFor(key string) time.Duration {
 const (
 	hostCPUCacheTTL   = 5 * time.Minute
 	hostStatsCacheTTL = 5 * time.Second
+	memProbeTimeout   = 1500 * time.Millisecond
+	memProbeWorkers   = 8
 )
 
 // Service samples metrics and serves chart data.
 type Service struct {
-	app *core.App
+	app         *core.App
+	readMeminfo func(ctx context.Context, name string) (string, error)
 
 	mu   sync.Mutex
 	last map[string]cpuSample
@@ -69,7 +74,16 @@ type cpuSample struct {
 
 // New creates the monitoring service.
 func New(app *core.App) *Service {
-	return &Service{app: app, last: map[string]cpuSample{}}
+	return &Service{
+		app:  app,
+		last: map[string]cpuSample{},
+		readMeminfo: func(ctx context.Context, name string) (string, error) {
+			if app == nil || app.Incus == nil {
+				return "", nil
+			}
+			return app.Incus.Exec(ctx, name, "", "cat", "/proc/meminfo")
+		},
+	}
 }
 
 // Run samples every instance on a timer until the context is cancelled.
@@ -108,6 +122,8 @@ func (s *Service) SampleAll(ctx context.Context) error {
 		return err
 	}
 
+	meminfoByInst := s.collectGuestMeminfo(ctx, fulls)
+
 	// Hoist hostCPUs once per round if any instance lacks an explicit CPU limit.
 	hostCPUs := -1
 	batch := make([]models.Metric, 0, len(fulls))
@@ -115,7 +131,7 @@ func (s *Service) SampleAll(ctx context.Context) error {
 		if fulls[i].State != nil && incus.InstanceCPU(fulls[i].Instance) <= 0 && hostCPUs < 0 {
 			hostCPUs = s.hostCPUs()
 		}
-		if m := s.measureWithHostCPUs(&fulls[i], hostCPUs); m != nil {
+		if m := s.measureWithHostCPUs(&fulls[i], hostCPUs, meminfoByInst[fulls[i].Name]); m != nil {
 			batch = append(batch, *m)
 		}
 	}
@@ -131,8 +147,12 @@ func (s *Service) Sample(ctx context.Context, name string) error {
 	return s.sample(ctx, full)
 }
 
-func (s *Service) sample(_ context.Context, full *incusapi.InstanceFull) error {
-	m := s.measure(full)
+func (s *Service) sample(ctx context.Context, full *incusapi.InstanceFull) error {
+	var meminfoRaw string
+	if full != nil && full.State != nil && full.State.StatusCode == incusapi.Running {
+		meminfoRaw = s.probeGuestMeminfo(ctx, full.Name)
+	}
+	m := s.measureWithHostCPUs(full, -1, meminfoRaw)
 	if m == nil {
 		return nil
 	}
@@ -142,10 +162,10 @@ func (s *Service) sample(_ context.Context, full *incusapi.InstanceFull) error {
 // measure turns an instance's live state into a sample, or nil when the
 // instance is not running. It keeps the CPU baseline between calls.
 func (s *Service) measure(full *incusapi.InstanceFull) *models.Metric {
-	return s.measureWithHostCPUs(full, -1)
+	return s.measureWithHostCPUs(full, -1, "")
 }
 
-func (s *Service) measureWithHostCPUs(full *incusapi.InstanceFull, hostCPUs int) *models.Metric {
+func (s *Service) measureWithHostCPUs(full *incusapi.InstanceFull, hostCPUs int, meminfoRaw string) *models.Metric {
 	state := full.State
 	if state == nil {
 		return nil
@@ -183,18 +203,174 @@ func (s *Service) measureWithHostCPUs(full *incusapi.InstanceFull, hostCPUs int)
 	s.mu.Unlock()
 
 	rx, tx := incus.StateNetworkTotals(state)
+	memUsed, memTotal := EffectiveMemoryUsed(inst, state, meminfoRaw)
 
 	return &models.Metric{
 		InstanceName: inst.Name,
 		TS:           now,
 		CPUPct:       math.Round(pct*100) / 100,
-		MemUsed:      state.Memory.Usage,
-		MemTotal:     state.Memory.Total,
+		MemUsed:      memUsed,
+		MemTotal:     memTotal,
 		DiskUsed:     incus.StateDiskUsed(state),
 		DiskTotal:    incus.InstanceDiskBytes(inst),
 		NetRxBytes:   rx,
 		NetTxBytes:   tx,
 	}
+}
+
+func (s *Service) collectGuestMeminfo(ctx context.Context, fulls []incusapi.InstanceFull) map[string]string {
+	out := make(map[string]string)
+	if s.readMeminfo == nil || len(fulls) == 0 {
+		return out
+	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, memProbeWorkers)
+	)
+	for i := range fulls {
+		full := &fulls[i]
+		if full.State == nil || full.State.StatusCode != incusapi.Running {
+			continue
+		}
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			raw := s.probeGuestMeminfo(ctx, name)
+			if raw != "" {
+				mu.Lock()
+				out[name] = raw
+				mu.Unlock()
+			}
+		}(full.Name)
+	}
+	wg.Wait()
+	return out
+}
+
+func (s *Service) probeGuestMeminfo(ctx context.Context, name string) string {
+	if s.readMeminfo == nil {
+		return ""
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, memProbeTimeout)
+	defer cancel()
+	raw, err := s.readMeminfo(probeCtx, name)
+	if err != nil {
+		return ""
+	}
+	return raw
+}
+
+// EffectiveMemoryUsed returns active in-guest memory usage (matching `top` /
+// `free`: MemTotal - MemAvailable, excluding reclaimable page cache) when
+// available, falling back to Incus's state.Memory.Usage.
+func EffectiveMemoryUsed(inst incusapi.Instance, state *incusapi.InstanceState, meminfoRaw string) (usedBytes, totalBytes int64) {
+	if state == nil {
+		return 0, 0
+	}
+	usedBytes = state.Memory.Usage
+	totalBytes = state.Memory.Total
+
+	if meminfoRaw == "" {
+		return usedBytes, totalBytes
+	}
+
+	guestTotal, guestUsed, ok := ParseMeminfo(meminfoRaw)
+	if !ok || guestTotal <= 0 {
+		return usedBytes, totalBytes
+	}
+
+	// Only accept /proc/meminfo when it reflects the instance's own memory:
+	// VMs always have an isolated kernel; containers require LXCFS / cgroup
+	// virtualization so host RAM is not reported as container RAM.
+	isVM := incus.InstanceKind(inst) == "virtual-machine"
+	scoped := totalBytes > 0 && guestTotal <= totalBytes+totalBytes/10
+	if !isVM && !scoped {
+		return usedBytes, totalBytes
+	}
+
+	if totalBytes <= 0 {
+		totalBytes = guestTotal
+	}
+	if totalBytes > 0 && guestUsed > totalBytes {
+		guestUsed = totalBytes
+	}
+	return guestUsed, totalBytes
+}
+
+// ParseMeminfo parses Linux /proc/meminfo and computes active memory in bytes
+// as MemTotal - MemAvailable (matching procps `top` and `free`). If
+// MemAvailable is absent (older kernels), it falls back to subtracting MemFree,
+// Buffers, Cached, and SReclaimable from MemTotal.
+func ParseMeminfo(raw string) (totalBytes, usedBytes int64, ok bool) {
+	var (
+		total, free, avail, buffers, cached, sreclaimable int64
+		hasTotal, hasFree, hasAvail                       bool
+	)
+
+	for _, line := range strings.Split(raw, "\n") {
+		key, rest, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		val, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || val < 0 {
+			continue
+		}
+		var mult int64 = 1
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "kB") {
+			mult = 1024
+		}
+		bytes := val * mult
+
+		switch key {
+		case "MemTotal":
+			total = bytes
+			hasTotal = true
+		case "MemFree":
+			free = bytes
+			hasFree = true
+		case "MemAvailable":
+			avail = bytes
+			hasAvail = true
+		case "Buffers":
+			buffers = bytes
+		case "Cached":
+			cached = bytes
+		case "SReclaimable":
+			sreclaimable = bytes
+		}
+	}
+
+	if !hasTotal || total <= 0 {
+		return 0, 0, false
+	}
+
+	var used int64
+	switch {
+	case hasAvail:
+		used = total - avail
+	case hasFree:
+		used = total - free - buffers - cached - sreclaimable
+	default:
+		return 0, 0, false
+	}
+	if used < 0 {
+		used = 0
+	}
+	return total, used, true
 }
 
 // maxChartPoints caps how many samples a chart receives. A month at one

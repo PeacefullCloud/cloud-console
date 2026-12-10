@@ -254,6 +254,7 @@ func (s *Server) createData(w http.ResponseWriter, r *http.Request) (createData,
 
 	// Saved keys belong to the instance owner, not necessarily the actor.
 	data.SSHKeys = s.createKeyOptions(r)
+	data.DefaultLaunchScript = s.Instances.GetDefaultLaunchScript()
 
 	return data, nil
 }
@@ -323,8 +324,9 @@ func (s *Server) handleCreateSubmit(w http.ResponseWriter, r *http.Request) {
 		Kind:         strings.TrimSpace(r.FormValue("kind")),
 		RootPassword: r.FormValue("root_password"),
 		SSHKey:       strings.TrimSpace(r.FormValue("ssh_key")),
-		LaunchScript: r.FormValue("launch_script"),
-		Domain:       strings.TrimSpace(r.FormValue("domain")),
+		LaunchScript:            r.FormValue("launch_script"),
+		SkipDefaultLaunchScript: r.FormValue("use_default_launch_script") == "0" || (r.FormValue("default_launch_script_present") == "1" && r.FormValue("use_default_launch_script") != "1"),
+		Domain:                  strings.TrimSpace(r.FormValue("domain")),
 		Notes:        strings.TrimSpace(r.FormValue("notes")),
 		StoragePool:  r.FormValue("storage_pool"),
 		OwnerID:      ownerID,
@@ -522,7 +524,8 @@ func (s *Server) instanceData(w http.ResponseWriter, r *http.Request, name, tab,
 
 	if tab == "networking" {
 		data.Networks = s.networkDevices(name)
-		data.PortForwards = s.portForwards(name)
+		data.PortForwards = s.portForwards(r.Context(), name)
+		data.OccupiedPorts = s.Instances.ListOccupiedPorts(r.Context(), data.PublicIP)
 		if checkAdminAccess(r) == nil {
 			if all, ierr := s.Instances.ListDedicatedIPs(); ierr == nil {
 				for _, ip := range all {
@@ -899,8 +902,9 @@ func (s *Server) handlePortForwardAdd(w http.ResponseWriter, r *http.Request) {
 	if proto == "" {
 		proto = "tcp"
 	}
-	listenPort := atoiDefault(r.FormValue("listen_port"), 0)
-	targetPort := atoiDefault(r.FormValue("target_port"), 0)
+	listenPort := strings.TrimSpace(r.FormValue("listen_port"))
+	targetPort := strings.TrimSpace(r.FormValue("target_port"))
+	description := strings.TrimSpace(r.FormValue("description"))
 	username := usernameOf(userFrom(r))
 	fallback := s.InstanceURL(name) + "?tab=networking"
 
@@ -908,16 +912,22 @@ func (s *Server) handlePortForwardAdd(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		ctx, cancel := operationContext(r)
 		defer cancel()
-		err = s.Instances.AddPortForward(ctx, name, proto, listenPort, targetPort)
+		err = s.Instances.AddPortForward(ctx, name, proto, listenPort, targetPort, description)
 	}
-	detail := strings.ToUpper(proto) + " " + strconv.Itoa(listenPort) + " -> " + strconv.Itoa(targetPort)
+	if targetPort == "" {
+		targetPort = listenPort
+	}
+	detail := strings.ToUpper(proto) + " " + listenPort + " -> " + targetPort
 	s.App.Activity.Record(username, "Add port forward", name, detail, err)
 	s.finish(w, r, fallback, err, "Forwarded "+detail+".")
 }
 
 func (s *Server) handlePortForwardDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	devName := r.PathValue("dev")
+	id := strings.TrimSpace(r.FormValue("id"))
+	if id == "" {
+		id = r.PathValue("dev")
+	}
 	username := usernameOf(userFrom(r))
 	fallback := s.InstanceURL(name) + "?tab=networking"
 
@@ -925,10 +935,10 @@ func (s *Server) handlePortForwardDelete(w http.ResponseWriter, r *http.Request)
 	if err == nil {
 		ctx, cancel := operationContext(r)
 		defer cancel()
-		err = s.Instances.RemovePortForward(ctx, name, devName)
+		err = s.Instances.RemovePortForward(ctx, name, id)
 	}
-	s.App.Activity.Record(username, "Remove port forward", name, devName, err)
-	s.finish(w, r, fallback, err, "Removed port forward "+devName+".")
+	s.App.Activity.Record(username, "Remove port forward", name, id, err)
+	s.finish(w, r, fallback, err, "Removed port forward.")
 }
 
 func (s *Server) handleInstanceDedicatedIPAssign(w http.ResponseWriter, r *http.Request) {

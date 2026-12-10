@@ -12,6 +12,133 @@
   {{if .Error}}<div class="flash flash-err">{{.Error}}</div>{{end}}
   {{if .Notice}}<div class="flash flash-ok">{{.Notice}}</div>{{end}}
 
+  <div class="split mb-16">
+    <div class="split-main">
+      <div class="card">
+        <div class="card-head">
+          <div class="grow">
+            <div class="card-title">Port forwarding</div>
+            <p class="card-sub">Map public TCP/UDP ports or ranges on {{if .PublicIP}}<span class="mono">{{.PublicIP}}</span>{{else}}the host{{end}} directly to VMs and containers via Incus network forwards. Rules persist across server restarts.</p>
+          </div>
+          <span class="pill">{{len .PortForwards}}</span>
+        </div>
+        {{if .PortForwards}}
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Protocol</th>
+                <th>Host port</th>
+                <th>Target</th>
+                <th>Description</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .PortForwards}}
+              <tr>
+                <td><span class="pill">{{.Protocol}}</span></td>
+                <td class="mono strong">{{if .ListenIP}}{{.ListenIP}}:{{end}}{{.ListenPort}}</td>
+                <td>
+                  {{if .InstanceName}}<a href="/instances/{{.InstanceName}}?tab=networking"><strong>{{.InstanceName}}</strong></a>{{else}}<span class="muted">unknown</span>{{end}}
+                  <div class="snap-meta mono">→ {{.TargetIP}}:{{.TargetPort}}</div>
+                </td>
+                <td class="muted small">{{if .Description}}{{.Description}}{{else}}—{{end}}</td>
+                <td class="right">
+                  {{if canWrite $.User}}
+                  <form method="post" action="/networking/ports/delete" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <input type="hidden" name="instance_name" value="{{.InstanceName}}">
+                    <button class="btn btn-sm btn-danger" type="submit" data-confirm="Remove port forward {{.Protocol}} {{.ListenPort}} → {{.TargetPort}}?">Remove</button>
+                  </form>
+                  {{end}}
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+        <div class="empty">
+          <h3>No port forwards yet</h3>
+          <p>Expose services like FTP (21, 50000-50019), game servers, or custom TCP/UDP ports to any VM or container.</p>
+        </div>
+        {{end}}
+
+        {{if .OccupiedPorts}}
+        <details class="disclosure mt-16">
+          <summary>Occupied &amp; reserved host ports ({{len .OccupiedPorts}})</summary>
+          <div class="disclosure-body">
+            <div class="table-wrap">
+              <table class="table">
+                <thead><tr><th>Protocol</th><th>Port / range</th><th>Source</th><th>Used by</th></tr></thead>
+                <tbody>
+                  {{range .OccupiedPorts}}
+                  <tr>
+                    <td><span class="pill">{{.Protocol}}</span></td>
+                    <td class="mono">{{.Port}}</td>
+                    <td class="muted small">{{.Source}}</td>
+                    <td class="muted small">{{.Detail}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+        {{end}}
+      </div>
+    </div>
+
+    {{if canWrite .User}}
+    <div class="split-side">
+      <div class="card">
+        <div class="card-head">
+          <div class="grow">
+            <div class="card-title">Add port forward</div>
+            <p class="card-sub">Supports any free port (1–65535) or range (e.g. <span class="mono">50000-50019</span>). Instance private IP is pinned automatically.</p>
+          </div>
+        </div>
+        <form method="post" action="/networking/ports">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <div class="field">
+            <label for="pf_instance">Instance</label>
+            <select id="pf_instance" name="instance_name" required>
+              <option value="">Choose an instance…</option>
+              {{range .Instances}}
+              <option value="{{.Name}}">{{.Name}}{{if .IP}} ({{.IP}}){{end}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="pf_proto">Protocol</label>
+              <select id="pf_proto" name="protocol">
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pf_listen">Host port / range</label>
+              <input id="pf_listen" name="listen_port" type="text" class="mono" placeholder="21 or 50000-50019" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="pf_target">Instance port / range</label>
+            <input id="pf_target" name="target_port" type="text" class="mono" placeholder="21 (leave blank to match host port)">
+          </div>
+          <div class="field">
+            <label for="pf_desc">Label (optional)</label>
+            <input id="pf_desc" name="description" type="text" maxlength="64" placeholder="FTP control, Passive FTP, etc.">
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Add port forward</button>
+        </form>
+      </div>
+    </div>
+    {{end}}
+  </div>
+
   {{if $admin}}
   <div class="split mb-16">
     <div class="split-main">

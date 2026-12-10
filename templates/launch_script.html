@@ -1,0 +1,93 @@
+{{define "title"}}Default launch script{{end}}
+{{define "content"}}
+{{$admin := canAdmin .User}}
+<div class="wrap">
+  <div class="page-head">
+    <div class="grow">
+      <h1>Default launch script</h1>
+      <p class="page-sub">Configure a script that runs automatically on new VMs and containers. Output is logged inside each instance at <span class="mono">/var/log/cloud-console-default-launch.log</span>.</p>
+    </div>
+    <div>
+      {{if .Config.Enabled}}
+      <span class="pill pill-ok">Enabled</span>
+      {{else}}
+      <span class="pill">Disabled</span>
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Error}}<div class="flash flash-err">{{.Error}}</div>{{end}}
+  {{if .Notice}}<div class="flash flash-ok">{{.Notice}}</div>{{end}}
+
+  <div class="split">
+    <div class="split-main">
+      <div class="card">
+        <div class="card-head">
+          <div class="grow">
+            <div class="card-title">Script configuration</div>
+            <p class="card-sub">Supports POSIX shell scripts (<span class="mono">#!/bin/sh</span>, <span class="mono">#!/bin/bash</span>) or <span class="mono">#cloud-config</span>. Stored persistently in the console database.</p>
+          </div>
+        </div>
+
+        <form method="post" action="/launch-script">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+          <div class="field-row">
+            <div class="field">
+              <label for="ls_scope">Apply to</label>
+              <select id="ls_scope" name="scope" {{if not $admin}}disabled{{end}}>
+                <option value="all" {{if or (eq .Config.Scope "all") (eq .Config.Scope "")}}selected{{end}}>All instances (VMs &amp; containers)</option>
+                <option value="virtual-machine" {{if eq .Config.Scope "virtual-machine"}}selected{{end}}>Virtual machines only</option>
+                <option value="container" {{if eq .Config.Scope "container"}}selected{{end}}>Containers only</option>
+              </select>
+            </div>
+            <div class="field" style="display:flex;flex-direction:column;justify-content:center;gap:8px;padding-top:18px">
+              <label class="row-tight" style="cursor:pointer;font-weight:500">
+                <input type="checkbox" name="enabled" value="1" {{if .Config.Enabled}}checked{{end}} {{if not $admin}}disabled{{end}}>
+                Enable default launch script for new instances
+              </label>
+              <label class="row-tight" style="cursor:pointer;font-weight:500">
+                <input type="checkbox" name="run_on_rebuild" value="1" {{if .Config.RunOnRebuild}}checked{{end}} {{if not $admin}}disabled{{end}}>
+                Also run when rebuilding an instance
+              </label>
+            </div>
+          </div>
+
+          <div class="field mt-16">
+            <label for="ls_script">Default script (up to 64 KB)</label>
+            <textarea id="ls_script" name="script" rows="14" class="mono" spellcheck="false"
+                      placeholder="#!/bin/sh&#10;set -e&#10;apt-get update &amp;&amp; apt-get install -y curl htop"
+                      {{if not $admin}}readonly{{end}}>{{.Config.Script}}</textarea>
+            <p class="hint">Runs as <span class="mono">root</span> right after the guest agent is ready. You can still opt out on individual instances in the Create wizard.</p>
+          </div>
+
+          {{if $admin}}
+          <div class="mt-16">
+            <button class="btn btn-primary" type="submit">Save default launch script</button>
+          </div>
+          {{else}}
+          <p class="hint mt-16">Only administrators can edit the console-wide default launch script.</p>
+          {{end}}
+        </form>
+      </div>
+    </div>
+
+    <div class="split-side">
+      <div class="card">
+        <div class="card-head">
+          <div class="grow">
+            <div class="card-title">How it works</div>
+          </div>
+        </div>
+        <ol class="muted small" style="margin:0;padding-left:18px;line-height:1.85">
+          <li>When enabled, every new instance matching the selected scope runs this script on first boot.</li>
+          <li>If you also enter a per-instance launch script in the Create wizard, the default script runs first and the per-instance script runs second.</li>
+          <li>On the Create wizard you can uncheck <strong>Run default launch script</strong> to skip it for a single instance.</li>
+          <li>If <strong>Also run when rebuilding</strong> is checked, rebuilding an instance re-applies this script after boot.</li>
+          <li>Execution output is saved inside the instance at <span class="mono">/var/log/cloud-console-default-launch.log</span>.</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</div>
+{{end}}
