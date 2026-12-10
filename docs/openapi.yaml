@@ -1,0 +1,977 @@
+openapi: 3.1.0
+info:
+  title: Peaceful Cloud Console REST API
+  version: "1.0.0"
+  description: |
+    JSON REST API (`/api/v1/*`) for managing Incus instances, domains, port forwards,
+    dedicated public IPs, snapshots, local/S3/Restic backups, background jobs,
+    audit activity, SSH keys, API tokens, and users.
+
+    All endpoints require a per-user Bearer API token (`Authorization: Bearer pcc_...`).
+    Tokens inherit the owning user's RBAC role (`admin`, `operator`, `viewer`) and
+    tenant isolation scope, and enforce `read` vs `write` token scope.
+    Long-running operations return `202 Accepted` with a background `Job` object
+    that can be polled via `GET /api/v1/jobs/{id}` or streamed in real time via
+    Server-Sent Events at `GET /api/v1/jobs/{id}/stream`.
+servers:
+  - url: http://localhost:8080
+    description: Local console instance
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Identity & Host
+  - name: Instances
+  - name: Domains & Networking
+  - name: Snapshots & Backups
+  - name: Jobs & Activity
+  - name: Users & Security
+  - name: SSH Keys & Tokens
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: pcc_token
+      description: Per-user API token created in Settings → Security or POST /api/v1/tokens.
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code: { type: string }
+    Job:
+      type: object
+      properties:
+        ID: { type: string }
+        Kind: { type: string, example: instance.create }
+        Target: { type: string }
+        Status: { type: string, enum: [queued, running, done, failed] }
+        Progress: { type: integer, minimum: 0, maximum: 100 }
+        Message: { type: string }
+        Error: { type: string }
+        CreatedBy: { type: string }
+        OwnerID: { type: integer }
+        CreatedAt: { type: string, format: date-time }
+        StartedAt: { type: string, format: date-time, nullable: true }
+        EndedAt: { type: string, format: date-time, nullable: true }
+    JobAccepted:
+      type: object
+      required: [job]
+      properties:
+        job:
+          $ref: '#/components/schemas/Job'
+    UserView:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { type: string, enum: [admin, operator, viewer] }
+        auth_method: { type: string, enum: [either, password, sso] }
+        max_instances: { type: integer }
+        totp_enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        last_login_at: { type: string, format: date-time, nullable: true }
+    UserSecurityAudit:
+      type: object
+      properties:
+        total_users: { type: integer }
+        users_with_2fa: { type: integer }
+        users_without_2fa:
+          type: array
+          items: { $ref: '#/components/schemas/UserView' }
+        without_2fa_count: { type: integer }
+        never_logged_in:
+          type: array
+          items: { type: string }
+        by_role:
+          type: object
+          additionalProperties: { type: integer }
+        by_auth_method:
+          type: object
+          additionalProperties: { type: integer }
+    BackupDestinationView:
+      type: object
+      properties:
+        id: { type: integer }
+        user_id: { type: integer }
+        name: { type: string }
+        kind: { type: string, enum: [s3, sftp, local] }
+        repo_url: { type: string }
+        s3_region: { type: string }
+        keep_last: { type: integer }
+        keep_daily: { type: integer }
+        keep_weekly: { type: integer }
+        last_checked_at: { type: string, format: date-time, nullable: true }
+        last_check_status: { type: string }
+        created_at: { type: string, format: date-time }
+    APIToken:
+      type: object
+      properties:
+        ID: { type: integer }
+        UserID: { type: integer }
+        Username: { type: string }
+        Name: { type: string }
+        TokenPrefix: { type: string, example: pcc_a1b2c3d4 }
+        Scope: { type: string, enum: [read, write] }
+        CreatedAt: { type: string, format: date-time }
+        LastUsedAt: { type: string, format: date-time, nullable: true }
+        ExpiresAt: { type: string, format: date-time, nullable: true }
+    CreateInstanceRequest:
+      type: object
+      required: [name, image_id]
+      properties:
+        name: { type: string, example: web-prod }
+        image_id: { type: string, example: ubuntu-24.04 }
+        kind: { type: string, enum: [container, virtual-machine], default: container }
+        cpu: { type: integer, default: 1 }
+        memory_mb: { type: integer, default: 1024 }
+        disk_gb: { type: integer, default: 10 }
+        storage_pool: { type: string }
+        domain: { type: string }
+        notes: { type: string }
+        root_password: { type: string }
+        ssh_key: { type: string }
+        launch_script: { type: string }
+        skip_default_launch_script: { type: boolean }
+
+paths:
+  /api/v1/me:
+    get:
+      tags: [Identity & Host]
+      summary: Get current authenticated user and token metadata
+      responses:
+        "200": { description: Authenticated principal }
+        "401": { description: Unauthorized }
+  /api/v1/host:
+    get:
+      tags: [Identity & Host]
+      summary: Get host CPU, memory, storage pools, Incus version, and Caddy/S3 status
+      responses:
+        "200": { description: Host summary }
+  /api/v1/images:
+    get:
+      tags: [Identity & Host]
+      summary: List available OS and application images for instance creation
+      responses:
+        "200": { description: Image catalog }
+
+  /api/v1/instances:
+    get:
+      tags: [Instances]
+      summary: List visible instances
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+          description: Substring filter on name, image, IP, or primary domain
+        - name: status
+          in: query
+          schema: { type: string, enum: [Running, Stopped] }
+      responses:
+        "200": { description: Scoped instance list }
+    post:
+      tags: [Instances]
+      summary: Launch a new instance asynchronously
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateInstanceRequest' }
+      responses:
+        "202":
+          description: Launch job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+        "403": { description: Forbidden or quota exceeded }
+
+  /api/v1/instances/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Instances]
+      summary: Get instance details
+      responses:
+        "200": { description: Instance details }
+        "404": { description: Not found }
+    delete:
+      tags: [Instances]
+      summary: Delete an instance
+      responses:
+        "200": { description: Deleted }
+
+  /api/v1/instances/{name}/actions:
+    post:
+      tags: [Instances]
+      summary: Start, stop, force_stop, or restart an instance
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [start, stop, force_stop, restart] }
+      responses:
+        "200": { description: Action completed }
+
+  /api/v1/instances/{name}/rebuild:
+    post:
+      tags: [Instances]
+      summary: Rebuild an instance from a fresh image asynchronously
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [image_id]
+              properties:
+                image_id: { type: string, example: ubuntu-24.04 }
+      responses:
+        "202":
+          description: Rebuild job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/instances/{name}/limits:
+    patch:
+      tags: [Instances]
+      summary: Update CPU, memory (MB), and/or root disk (GB) limits
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cpu: { type: integer }
+                memory_mb: { type: integer }
+                disk_gb: { type: integer }
+      responses:
+        "200": { description: Limits updated }
+
+  /api/v1/instances/{name}/rename:
+    post:
+      tags: [Instances]
+      summary: Rename an instance
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        "200": { description: Renamed }
+
+  /api/v1/instances/{name}/notes:
+    put:
+      tags: [Instances]
+      summary: Update console notes on an instance
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notes: { type: string }
+      responses:
+        "200": { description: Notes saved }
+
+  /api/v1/instances/{name}/metrics:
+    get:
+      tags: [Instances]
+      summary: Get sampled CPU, memory, disk, and network metrics
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: window
+          in: query
+          schema: { type: string, enum: [hour, six, day, week, month], default: hour }
+      responses:
+        "200": { description: Metric samples }
+
+  /api/v1/domains:
+    get:
+      tags: [Domains & Networking]
+      summary: List domains in scope
+      responses:
+        "200": { description: Domain list }
+
+  /api/v1/instances/{name}/domains:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Domains & Networking]
+      summary: List domains attached to an instance
+      responses:
+        "200": { description: Instance domains }
+    post:
+      tags: [Domains & Networking]
+      summary: Assign a domain to an instance and sync Caddy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain]
+              properties:
+                domain: { type: string, example: app.example.com }
+                port: { type: integer, default: 80 }
+      responses:
+        "201": { description: Domain assigned }
+
+  /api/v1/domains/{id}:
+    delete:
+      tags: [Domains & Networking]
+      summary: Remove a domain by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Domain removed }
+
+  /api/v1/port-forwards:
+    get:
+      tags: [Domains & Networking]
+      summary: List port forwards in scope
+      parameters:
+        - name: instance
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: Port forwards }
+
+  /api/v1/instances/{name}/port-forwards:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Domains & Networking]
+      summary: List port forwards for one instance
+      responses:
+        "200": { description: Instance port forwards }
+    post:
+      tags: [Domains & Networking]
+      summary: Add a TCP/UDP port forward or port range
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [listen_port]
+              properties:
+                protocol: { type: string, enum: [tcp, udp], default: tcp }
+                listen_port: { type: string, example: "8080" }
+                target_port: { type: string, example: "80" }
+                description: { type: string }
+      responses:
+        "201": { description: Port forward added }
+
+  /api/v1/instances/{name}/port-forwards/{id}:
+    delete:
+      tags: [Domains & Networking]
+      summary: Remove a port forward rule
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, example: "net:tcp:8080" }
+      responses:
+        "200": { description: Port forward removed }
+
+  /api/v1/dedicated-ips:
+    get:
+      tags: [Domains & Networking]
+      summary: List dedicated public IPs
+      responses:
+        "200": { description: Dedicated IPs }
+
+  /api/v1/dedicated-ips/{id}/assign:
+    post:
+      tags: [Domains & Networking]
+      summary: Assign a dedicated IP to an instance (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [instance]
+              properties:
+                instance: { type: string }
+      responses:
+        "200": { description: Dedicated IP assigned }
+
+  /api/v1/dedicated-ips/{id}/unassign:
+    post:
+      tags: [Domains & Networking]
+      summary: Unassign a dedicated IP (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Dedicated IP unassigned }
+
+  /api/v1/snapshots:
+    get:
+      tags: [Snapshots & Backups]
+      summary: List Incus snapshots in scope
+      parameters:
+        - name: instance
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: Snapshot list }
+
+  /api/v1/instances/{name}/snapshots:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Snapshots & Backups]
+      summary: List snapshots for one instance
+      responses:
+        "200": { description: Instance snapshots }
+    post:
+      tags: [Snapshots & Backups]
+      summary: Create an Incus snapshot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                note: { type: string }
+      responses:
+        "201": { description: Snapshot created }
+
+  /api/v1/instances/{name}/snapshots/{snapshot}/restore:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Restore an instance to a snapshot
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: snapshot
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Snapshot restored }
+
+  /api/v1/instances/{name}/snapshots/{snapshot}:
+    delete:
+      tags: [Snapshots & Backups]
+      summary: Delete a snapshot
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: snapshot
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Snapshot deleted }
+
+  /api/v1/backups:
+    get:
+      tags: [Snapshots & Backups]
+      summary: List portable backups (local and S3) in scope
+      parameters:
+        - name: instance
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: Backup list }
+
+  /api/v1/instances/{name}/backups:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Snapshots & Backups]
+      summary: List backups for one instance
+      responses:
+        "200": { description: Instance backups }
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue a backup archive job asynchronously
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                export_s3: { type: boolean }
+      responses:
+        "202":
+          description: Backup job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/instances/{name}/backups/{backup}/restore:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue a backup restore job asynchronously
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: backup
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_instance: { type: string }
+                fail_if_exists: { type: boolean }
+      responses:
+        "202":
+          description: Restore job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/instances/{name}/backups/{backup}:
+    delete:
+      tags: [Snapshots & Backups]
+      summary: Enqueue deletion of a backup archive asynchronously
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+        - name: backup
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Delete job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/backup-destinations:
+    get:
+      tags: [Snapshots & Backups]
+      summary: List off-site Restic backup destinations (secrets redacted)
+      responses:
+        "200": { description: Destination list }
+
+  /api/v1/backup-destinations/{id}/check:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue an asynchronous Restic repository health check
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "202":
+          description: Check job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/backup-destinations/{id}/prune:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue an asynchronous Restic retention prune
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                instance: { type: string }
+      responses:
+        "202":
+          description: Prune job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/restic-snapshots:
+    get:
+      tags: [Snapshots & Backups]
+      summary: List off-site Restic snapshots in scope
+      parameters:
+        - name: instance
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: Restic snapshots }
+
+  /api/v1/instances/{name}/restic-backups:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue an off-site Restic backup job asynchronously
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [destination_id]
+              properties:
+                destination_id: { type: integer }
+                name: { type: string }
+      responses:
+        "202":
+          description: Restic backup job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/restic-snapshots/{id}/restore:
+    post:
+      tags: [Snapshots & Backups]
+      summary: Enqueue an off-site Restic snapshot restore asynchronously
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_instance: { type: string }
+                fail_if_exists: { type: boolean }
+      responses:
+        "202":
+          description: Restore job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/restic-snapshots/{id}:
+    delete:
+      tags: [Snapshots & Backups]
+      summary: Enqueue deletion of an off-site Restic snapshot asynchronously
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "202":
+          description: Delete job queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobAccepted' }
+
+  /api/v1/jobs:
+    get:
+      tags: [Jobs & Activity]
+      summary: List background jobs (filterable by status=failed|running|queued|done and target)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [queued, running, done, failed] }
+        - name: target
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 500 }
+      responses:
+        "200": { description: Scoped job list }
+
+  /api/v1/jobs/{id}:
+    get:
+      tags: [Jobs & Activity]
+      summary: Get background job status and progress
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Job details
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+
+  /api/v1/jobs/{id}/stream:
+    get:
+      tags: [Jobs & Activity]
+      summary: Stream live job progress over Server-Sent Events (SSE) until done or failed
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: text/event-stream emitting event=job updates and a terminal event=done or event=failed
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  /api/v1/activity:
+    get:
+      tags: [Jobs & Activity]
+      summary: List recent audit log entries in scope
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 500 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200": { description: Activity log }
+
+  /api/v1/users:
+    get:
+      tags: [Users & Security]
+      summary: List console users (admin only; filterable by totp_enabled=false and role)
+      parameters:
+        - name: role
+          in: query
+          schema: { type: string, enum: [admin, operator, viewer] }
+        - name: totp_enabled
+          in: query
+          schema: { type: string, enum: ["true", "false"] }
+      responses:
+        "200": { description: User list (secrets omitted) }
+    post:
+      tags: [Users & Security]
+      summary: Create a new console user (admin write only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8 }
+                role: { type: string, enum: [admin, operator, viewer], default: operator }
+                max_instances: { type: integer, default: 0 }
+      responses:
+        "201": { description: User created }
+
+  /api/v1/users/security-audit:
+    get:
+      tags: [Users & Security]
+      summary: Get 2FA adoption, inactive accounts, and role/auth breakdown (admin only)
+      responses:
+        "200":
+          description: User security audit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSecurityAudit' }
+
+  /api/v1/users/{id}:
+    delete:
+      tags: [Users & Security]
+      summary: Delete a user (admin write only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: User deleted }
+
+  /api/v1/users/{id}/quota:
+    patch:
+      tags: [Users & Security]
+      summary: Update a user's instance quota (admin write only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [max_instances]
+              properties:
+                max_instances: { type: integer }
+      responses:
+        "200": { description: Quota updated }
+
+  /api/v1/users/{id}/totp/clear:
+    post:
+      tags: [Users & Security]
+      summary: Clear a user's 2FA configuration (admin write only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: 2FA cleared }
+
+  /api/v1/ssh-keys:
+    get:
+      tags: [SSH Keys & Tokens]
+      summary: List caller's stored SSH public keys
+      responses:
+        "200": { description: SSH keys }
+    post:
+      tags: [SSH Keys & Tokens]
+      summary: Add an SSH public key to caller's vault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, public_key]
+              properties:
+                name: { type: string }
+                public_key: { type: string }
+      responses:
+        "201": { description: SSH key added }
+
+  /api/v1/ssh-keys/{id}:
+    delete:
+      tags: [SSH Keys & Tokens]
+      summary: Delete one of caller's SSH keys
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: SSH key deleted }
+
+  /api/v1/tokens:
+    get:
+      tags: [SSH Keys & Tokens]
+      summary: List caller's API tokens (admins may pass ?all=true)
+      parameters:
+        - name: all
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200": { description: Token metadata list }
+    post:
+      tags: [SSH Keys & Tokens]
+      summary: Create a new API token (plaintext secret returned once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                scope: { type: string, enum: [read, write], default: write }
+                expires_days: { type: integer, default: 0 }
+      responses:
+        "201": { description: Token created }
+
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [SSH Keys & Tokens]
+      summary: Revoke an API token
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Token revoked }

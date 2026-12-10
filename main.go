@@ -23,6 +23,7 @@ import (
 
 	"github.com/peaceful/cloud-console/internal/activity"
 	"github.com/peaceful/cloud-console/internal/alerts"
+	"github.com/peaceful/cloud-console/internal/api"
 	"github.com/peaceful/cloud-console/internal/auth"
 	"github.com/peaceful/cloud-console/internal/backups"
 	"github.com/peaceful/cloud-console/internal/caddy"
@@ -33,6 +34,7 @@ import (
 	"github.com/peaceful/cloud-console/internal/incus"
 	"github.com/peaceful/cloud-console/internal/instances"
 	"github.com/peaceful/cloud-console/internal/jobs"
+	consolemcp "github.com/peaceful/cloud-console/internal/mcp"
 	"github.com/peaceful/cloud-console/internal/monitoring"
 	"github.com/peaceful/cloud-console/internal/secrets"
 	"github.com/peaceful/cloud-console/internal/snapshots"
@@ -195,6 +197,26 @@ func run() error {
 
 	web.SetJobWorkerCount(*workers)
 
+	apiServer := api.New(api.Deps{
+		App:        app,
+		Instances:  instancesService,
+		Domains:    domainsService,
+		Snapshots:  snapshotsService,
+		Backups:    backupsService,
+		Monitoring: monitoringService,
+		Version:    version,
+	})
+
+	mcpServer := consolemcp.New(consolemcp.Deps{
+		App:        app,
+		Instances:  instancesService,
+		Domains:    domainsService,
+		Snapshots:  snapshotsService,
+		Backups:    backupsService,
+		Monitoring: monitoringService,
+		Version:    version,
+	})
+
 	server := web.New(web.Deps{
 		App:        app,
 		Renderer:   renderer,
@@ -204,6 +226,8 @@ func run() error {
 		Backups:    backupsService,
 		Monitoring: monitoringService,
 		SSO:        ssoService,
+		API:        apiServer.Handler(),
+		MCP:        mcpServer.Handler(),
 		Version:    version,
 		Dev:        *dev,
 	})

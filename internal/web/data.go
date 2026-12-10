@@ -463,6 +463,12 @@ type settingsData struct {
 	// Sessions lists the signed-in user's own browsers.
 	Sessions []sessionView
 
+	// APITokens lists the signed-in user's REST API / MCP bearer tokens.
+	// NewAPIToken is set only once, in the response that creates a token.
+	APITokens   []models.APIToken
+	NewAPIToken string
+	BaseURL     string
+
 	// Two-factor state for the signed-in user, plus a pending setup secret
 	// shown once right after generation.
 	TOTPEnabled     bool

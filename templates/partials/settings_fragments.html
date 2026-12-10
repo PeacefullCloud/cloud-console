@@ -236,3 +236,86 @@
 {{template "sessions_card" .}}
 {{template "settings_flash_oob" .}}
 {{end}}
+
+{{define "api_tokens_card"}}
+<div class="card" id="api-tokens-card">
+  <div class="card-head">
+    <div class="grow">
+      <div class="card-title">API &amp; MCP tokens</div>
+      <p class="card-sub">Bearer tokens for the REST API (<code class="mono">/api/v1</code>) and MCP server (<code class="mono">/mcp</code>). Tokens inherit your role and workspace scope.</p>
+    </div>
+    <span class="pill">{{len .APITokens}}</span>
+  </div>
+
+  {{if .NewAPIToken}}
+  <div class="flash flash-ok mb-16">
+    <div>
+      <strong>Copy your new token now.</strong> It will not be shown again.
+      <pre class="code-block mt-8 mono">{{.NewAPIToken}}</pre>
+      <p class="hint mt-8">Use as <code class="mono">Authorization: Bearer {{.NewAPIToken}}</code> against <code class="mono">{{.BaseURL}}/api/v1/...</code> or <code class="mono">{{.BaseURL}}/mcp</code>.</p>
+    </div>
+  </div>
+  {{end}}
+
+  {{range .APITokens}}
+  <div class="snap-row">
+    <div class="grow">
+      <div class="snap-name">
+        {{.Name}}
+        <span class="pill {{if eq .Scope "write"}}pill-info{{end}}">{{.Scope}}</span>
+      </div>
+      <div class="snap-meta">
+        <code class="mono">{{.TokenPrefix}}...</code>
+        · created {{ago .CreatedAt}}
+        {{if .LastUsedAt}} · last used {{ago .LastUsedAt}}{{else}} · never used{{end}}
+        {{if .ExpiresAt}} · expires {{.ExpiresAt.Format "2006-01-02"}}{{end}}
+      </div>
+    </div>
+    <form method="post" action="/settings/tokens/{{.ID}}/delete"
+          hx-post="/settings/tokens/{{.ID}}/delete" hx-target="#api-tokens-card" hx-swap="outerHTML"
+          hx-confirm="Revoke API token '{{.Name}}'?" data-confirm="Revoke API token '{{.Name}}'?" hx-disabled-elt="find button">
+      <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+      <button class="btn btn-sm" type="submit">Revoke</button>
+    </form>
+  </div>
+  {{else}}
+  <p class="muted small">No API tokens yet.</p>
+  {{end}}
+
+  <form method="post" action="/settings/tokens"
+        hx-post="/settings/tokens" hx-target="#api-tokens-card" hx-swap="outerHTML"
+        hx-disabled-elt="find button" class="mt-16">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="field">
+      <label for="token_name">Token name</label>
+      <input id="token_name" name="name" type="text" maxlength="80" placeholder="e.g. Claude MCP, CI deploy" autocomplete="off" required>
+    </div>
+    <div class="row-tight">
+      <div class="field grow">
+        <label for="token_scope">Scope</label>
+        <select id="token_scope" name="scope">
+          {{if canWrite .User}}
+          <option value="write">Read &amp; write</option>
+          {{end}}
+          <option value="read">Read-only</option>
+        </select>
+      </div>
+      <div class="field grow">
+        <label for="token_expires">Expiry</label>
+        <select id="token_expires" name="expires_days">
+          <option value="0">Never</option>
+          <option value="30">30 days</option>
+          <option value="90">90 days</option>
+          <option value="365">1 year</option>
+        </select>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-sm" type="submit">Create token</button>
+  </form>
+</div>
+{{end}}
+
+{{define "api_tokens_response"}}
+{{template "api_tokens_card" .}}
+{{template "settings_flash_oob" .}}
+{{end}}

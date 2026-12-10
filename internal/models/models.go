@@ -258,3 +258,21 @@ type ResticSnapshot struct {
 	CreatedBy       string
 	CreatedAt       time.Time
 }
+
+// APIToken is a per-user bearer credential for the REST API and MCP server.
+// Only the SHA-256 hash is stored; TokenPrefix holds the non-secret display
+// prefix so users can identify keys in Settings.
+type APIToken struct {
+	ID          int64
+	UserID      int64
+	Username    string
+	Name        string
+	TokenPrefix string
+	Scope       string // read | write
+	CreatedAt   time.Time
+	LastUsedAt  *time.Time
+	ExpiresAt   *time.Time
+}
+
+// CanWrite reports whether the token permits mutating operations.
+func (t APIToken) CanWrite() bool { return t.Scope == "write" }

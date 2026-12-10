@@ -44,6 +44,11 @@ type Deps struct {
 	Monitoring *monitoring.Service
 	SSO        *sso.Service
 
+	// API and MCP are optional Bearer-authenticated handlers mounted at
+	// /api/v1/ and /mcp, bypassing browser session cookies and CSRF checks.
+	API http.Handler
+	MCP http.Handler
+
 	Version string
 	Dev     bool
 }
@@ -127,19 +132,29 @@ func (s *Server) CloseEventStreams() {
 
 // Handler returns the middleware-wrapped handler.
 func (s *Server) Handler(static http.Handler) http.Handler {
-	mux := http.NewServeMux()
+	webMux := http.NewServeMux()
 
 	// Static assets are served without authentication.
-	mux.Handle("GET /static/", noDirectoryListing(http.StripPrefix("/static/", static)))
-	mux.Handle("GET /healthz", http.HandlerFunc(s.health))
+	webMux.Handle("GET /static/", noDirectoryListing(http.StripPrefix("/static/", static)))
+	webMux.Handle("GET /healthz", http.HandlerFunc(s.health))
 
 	// Caddy's on-demand TLS gate must be reachable without a session.
-	mux.HandleFunc("GET /api/internal/tls-check", s.handleTLSAsk)
+	webMux.HandleFunc("GET /api/internal/tls-check", s.handleTLSAsk)
 
-	// Everything else goes through the full middleware chain.
-	mux.Handle("/", s.mux)
+	// Everything else goes through the browser session + CSRF chain.
+	webMux.Handle("/", s.mux)
 
-	return s.withSecurityHeaders(s.withLogging(s.withMaxBody(s.withAuth(s.withCSRF(mux)))))
+	root := http.NewServeMux()
+	if s.API != nil {
+		root.Handle("/api/v1/", s.API)
+	}
+	if s.MCP != nil {
+		root.Handle("/mcp", s.MCP)
+		root.Handle("/mcp/", s.MCP)
+	}
+	root.Handle("/", s.withAuth(s.withCSRF(webMux)))
+
+	return s.withSecurityHeaders(s.withLogging(s.withMaxBody(root)))
 }
 
 func (s *Server) routes() {
@@ -247,6 +262,8 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /settings/users/{id}/quota", s.handleUserQuota)
 	m.HandleFunc("POST /settings/sessions/{id}/revoke", s.handleSessionRevoke)
 	m.HandleFunc("POST /settings/sessions/revoke-others", s.handleSessionsRevokeOthers)
+	m.HandleFunc("POST /settings/tokens", s.handleAPITokenCreate)
+	m.HandleFunc("POST /settings/tokens/{id}/delete", s.handleAPITokenDelete)
 	m.HandleFunc("POST /settings/users/{id}/method", s.handleUserMethod)
 	m.HandleFunc("POST /settings/users/{id}/totp/clear", s.handleUserTOTPClear)
 	m.HandleFunc("POST /settings/sso", s.handleProviderSave)

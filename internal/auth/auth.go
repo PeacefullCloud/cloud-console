@@ -70,6 +70,10 @@ type Service struct {
 	stepMu   sync.Mutex
 	lastStep map[int64]int64
 
+	// tokenTouch debounces api_tokens.last_used_at updates.
+	touchMu    sync.Mutex
+	tokenTouch map[int64]time.Time
+
 	clock func() time.Time
 }
 
@@ -93,6 +97,7 @@ func New(db *database.DB, cfg *config.Config, log *slog.Logger) *Service {
 		totpThrottle:    NewThrottle(totpFailureLimit, throttleWindow),
 		confirmThrottle: NewThrottle(confirmFailureLimit, throttleWindow),
 		lastStep:        map[int64]int64{},
+		tokenTouch:      map[int64]time.Time{},
 		clock:           time.Now,
 	}
 }

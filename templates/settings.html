@@ -90,6 +90,7 @@
       {{template "totp_card" .}}
 
       <div class="settings-stack">
+        {{template "api_tokens_card" .}}
         {{template "sessions_card" .}}
 
         {{if .LinkProviders}}

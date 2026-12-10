@@ -756,9 +756,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 // renderSettings draws the Settings page. recoveryCodes is non-nil only in the
 // response to generating them, the one time they can be read.
 func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, recoveryCodes []string) {
+	data := s.buildSettingsData(w, r, recoveryCodes)
+	if data == nil {
+		return
+	}
+	s.render(w, r, "settings", http.StatusOK, *data)
+}
+
+func (s *Server) buildSettingsData(w http.ResponseWriter, r *http.Request, recoveryCodes []string) *settingsData {
 	data := settingsData{
 		baseData: s.newBase(w, r, "settings", "Settings"),
 		Tab:      settingsTab(r.URL.Query().Get("tab"), checkAdminAccess(r) == nil),
+		BaseURL:  strings.TrimRight(s.App.Cfg.BaseURL, "/"),
 	}
 	// Two-factor setup and fresh recovery codes live on the security tab.
 	if recoveryCodes != nil || r.URL.Query().Get("totp") == "setup" {
@@ -771,12 +780,13 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, recovery
 	if checkAdminAccess(r) == nil {
 		if err := s.fillAdminSettings(r, &data); err != nil {
 			s.renderError(w, r, "Settings", "settings", err)
-			return
+			return nil
 		}
 	}
 
 	if me := userFrom(r); me != nil {
 		data.Sessions = s.sessionViews(r, me.ID)
+		data.APITokens, _ = s.App.DB.ListAPITokensForUser(me.ID)
 		if enabled, err := s.SSO.PublicProviders(); err == nil {
 			data.LinkProviders = enabled
 			data.MyLinks = s.linkedProviders(me.ID)
@@ -800,7 +810,7 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, recovery
 		}
 	}
 
-	s.render(w, r, "settings", http.StatusOK, data)
+	return &data
 }
 
 // fillAdminSettings loads the settings that only administrators may see.

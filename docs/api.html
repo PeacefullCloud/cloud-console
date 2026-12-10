@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST API &amp; MCP Server — Peaceful Cloud Console</title>
+  <meta name="description" content="REST API (/api/v1/*) OpenAPI specification and Model Context Protocol (MCP) Streamable HTTP server documentation for Peaceful Cloud Console.">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#2563eb">
+  <link rel="canonical" href="https://peacefullcloud.github.io/cloud-console/api.html">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232563eb'/><text x='16' y='23' font-size='19' font-family='sans-serif' font-weight='bold' fill='white' text-anchor='middle'>P</text></svg>">
+
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="REST API &amp; MCP Server — Peaceful Cloud Console">
+  <meta property="og:description" content="Automate Peaceful Cloud Console with the JSON REST API and talk to your infrastructure from AI agents over MCP Streamable HTTP.">
+  <meta property="og:url" content="https://peacefullcloud.github.io/cloud-console/api.html">
+
+  <link rel="stylesheet" href="./assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span>Peaceful <strong>Cloud Console</strong></span>
+      </a>
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Toggle navigation" aria-expanded="false" aria-controls="site-nav">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 6h18M3 12h18M3 18h18"/>
+        </svg>
+      </button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary navigation">
+        <a href="./index.html">Overview</a>
+        <a href="./index.html#features">Features</a>
+        <a href="./installation.html">Installation</a>
+        <a href="./management.html">Management</a>
+        <a href="./api.html" aria-current="page">API &amp; MCP</a>
+        <a class="nav-cta" href="https://github.com/PeacefullCloud/cloud-console" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="docs-hero">
+    <div class="container">
+      <h1>REST API &amp; MCP Server</h1>
+      <p>Automate your console with the JSON REST API at <code>/api/v1/*</code> or connect AI assistants directly to the built-in Streamable HTTP MCP server at <code>/mcp</code>.</p>
+    </div>
+  </section>
+
+  <main id="main" class="container docs-layout">
+    <aside class="docs-toc" aria-label="On this page">
+      <h2>On this page</h2>
+      <ul>
+        <li><a href="#auth">Authentication &amp; scopes</a></li>
+        <li><a href="#async">Async jobs &amp; SSE stream</a></li>
+        <li><a href="#rest">REST API reference</a></li>
+        <li><a href="#examples">cURL examples</a></li>
+        <li><a href="#mcp-setup">MCP client setup</a></li>
+        <li><a href="#mcp-tools">MCP tool catalog</a></li>
+      </ul>
+    </aside>
+
+    <div class="docs-content">
+      <section class="doc-section" id="auth">
+        <h2>Authentication &amp; token scopes</h2>
+        <p>Both <code>/api/v1/*</code> and <code>/mcp</code> authenticate via per-user Bearer tokens and bypass browser session cookies and CSRF checks. Every request inherits the owning user's RBAC role (<code>admin</code>, <code>operator</code>, or <code>viewer</code>), tenant isolation scope, and audit logging.</p>
+        <ul>
+          <li>Create tokens in <strong>Settings → Security → API &amp; MCP tokens</strong> or via <code>POST /api/v1/tokens</code>.</li>
+          <li>Tokens start with <code>pcc_</code>. Only the SHA-256 hash is stored in SQLite; the plaintext secret is displayed once at creation time.</li>
+          <li><strong>Scopes:</strong> choose <code>read</code> (read-only queries, ideal for monitoring or audit agents) or <code>write</code> (full CRUD within the user's role). Viewer accounts are always restricted to <code>read</code>.</li>
+        </ul>
+        <div class="code-wrap">
+          <pre><code>Authorization: Bearer pcc_your_token_here</code></pre>
+        </div>
+        <p>Machine-readable OpenAPI 3.1 specification: <a href="./openapi.yaml"><code>docs/openapi.yaml</code></a>.</p>
+      </section>
+
+      <section class="doc-section" id="async">
+        <h2>Async jobs &amp; real-time SSE streaming</h2>
+        <p>Long-running infrastructure tasks (launching or rebuilding an instance, creating/restoring/deleting backups, and Restic check/prune operations) execute on the console's background worker pool and return <code>202 Accepted</code> immediately with a <code>job</code> payload:</p>
+        <div class="code-wrap">
+          <pre><code>{
+  "job": {
+    "ID": "a1b2c3d4e5f6",
+    "Kind": "instance.create",
+    "Target": "web-01",
+    "Status": "queued",
+    "Progress": 0,
+    "Message": "Queued"
+  }
+}</code></pre>
+        </div>
+        <p>Track completion either by polling <code>GET /api/v1/jobs/{id}</code> or by subscribing to the Server-Sent Events stream at <code>GET /api/v1/jobs/{id}/stream</code>, which emits <code>event: job</code> updates and closes with a terminal <code>event: done</code> or <code>event: failed</code> frame.</p>
+      </section>
+
+      <section class="doc-section" id="rest">
+        <h2>REST API reference</h2>
+        <p>All error responses use a consistent JSON envelope: <code>{"error": "...", "code": "..."}</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Group</th><th>Endpoints</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Identity &amp; Host</td>
+                <td><code>GET /api/v1/me</code>, <code>GET /api/v1/host</code>, <code>GET /api/v1/images</code></td>
+                <td>Current principal, host capacity/pools, image catalog</td>
+              </tr>
+              <tr>
+                <td>Instances</td>
+                <td><code>GET/POST /api/v1/instances</code>, <code>GET/DELETE /api/v1/instances/{name}</code>, <code>POST .../actions</code>, <code>POST .../rebuild</code>, <code>PATCH .../limits</code>, <code>POST .../rename</code>, <code>PUT .../notes</code>, <code>GET .../metrics</code></td>
+                <td><code>POST /instances</code> and <code>POST .../rebuild</code> return <code>202 Accepted</code></td>
+              </tr>
+              <tr>
+                <td>Domains</td>
+                <td><code>GET /api/v1/domains</code>, <code>GET/POST /api/v1/instances/{name}/domains</code>, <code>DELETE /api/v1/domains/{id}</code></td>
+                <td>Automatically syncs Caddy reverse-proxy config</td>
+              </tr>
+              <tr>
+                <td>Port Forwards &amp; IPs</td>
+                <td><code>GET /api/v1/port-forwards</code>, <code>GET/POST /api/v1/instances/{name}/port-forwards</code>, <code>DELETE .../port-forwards/{id}</code>, <code>GET /api/v1/dedicated-ips</code>, <code>POST /api/v1/dedicated-ips/{id}/assign|unassign</code></td>
+                <td>Supports single ports and ranges (e.g. <code>50000-50019</code>); dedicated IP assignment is admin-only</td>
+              </tr>
+              <tr>
+                <td>Snapshots</td>
+                <td><code>GET /api/v1/snapshots</code>, <code>GET/POST /api/v1/instances/{name}/snapshots</code>, <code>POST .../restore</code>, <code>DELETE .../{snapshot}</code></td>
+                <td>Fast local Incus snapshots</td>
+              </tr>
+              <tr>
+                <td>Backups &amp; Restic</td>
+                <td><code>GET /api/v1/backups</code>, <code>POST /api/v1/instances/{name}/backups</code>, <code>POST .../restore</code>, <code>DELETE .../{backup}</code>, <code>GET /api/v1/backup-destinations</code>, <code>POST .../check|prune</code>, <code>GET /api/v1/restic-snapshots</code>, <code>POST .../restic-backups</code>, <code>POST /api/v1/restic-snapshots/{id}/restore</code>, <code>DELETE /api/v1/restic-snapshots/{id}</code></td>
+                <td>All mutating backup operations return <code>202 Accepted</code> + job; destination secrets are always redacted</td>
+              </tr>
+              <tr>
+                <td>Jobs &amp; Activity</td>
+                <td><code>GET /api/v1/jobs</code>, <code>GET /api/v1/jobs/{id}</code>, <code>GET /api/v1/jobs/{id}/stream</code>, <code>GET /api/v1/activity</code></td>
+                <td>Filter jobs with <code>?status=failed&amp;target=web-01&amp;limit=50</code></td>
+              </tr>
+              <tr>
+                <td>Users &amp; 2FA (Admin)</td>
+                <td><code>GET/POST /api/v1/users</code>, <code>GET /api/v1/users/security-audit</code>, <code>DELETE /api/v1/users/{id}</code>, <code>PATCH .../quota</code>, <code>POST .../totp/clear</code></td>
+                <td>Filter users without 2FA via <code>GET /api/v1/users?totp_enabled=false</code></td>
+              </tr>
+              <tr>
+                <td>SSH Keys &amp; Tokens</td>
+                <td><code>GET/POST /api/v1/ssh-keys</code>, <code>DELETE /api/v1/ssh-keys/{id}</code>, <code>GET/POST /api/v1/tokens</code>, <code>DELETE /api/v1/tokens/{id}</code></td>
+                <td>Scoped to caller (admins may pass <code>?all=true</code> on <code>GET /tokens</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="doc-section" id="examples">
+        <h2>cURL examples</h2>
+        <div class="code-wrap">
+          <pre><code>export CONSOLE_URL="https://console.example.com"
+export CONSOLE_TOKEN="pcc_your_token_here"
+
+# 1. Launch an Ubuntu 24.04 container (returns 202 + job ID)
+curl -sS -X POST "$CONSOLE_URL/api/v1/instances" \
+  -H "Authorization: Bearer $CONSOLE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"web-01","image_id":"ubuntu-24.04","cpu":2,"memory_mb":2048,"disk_gb":20,"root_password":"change-me-now"}'
+
+# 2. Stream live progress of that job over SSE
+curl -sSN "$CONSOLE_URL/api/v1/jobs/&lt;job_id&gt;/stream" \
+  -H "Authorization: Bearer $CONSOLE_TOKEN"
+
+# 3. Assign a domain and forward TCP port 8080 -> 80
+curl -sS -X POST "$CONSOLE_URL/api/v1/instances/web-01/domains" \
+  -H "Authorization: Bearer $CONSOLE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"domain":"app.example.com","port":80}'
+
+curl -sS -X POST "$CONSOLE_URL/api/v1/instances/web-01/port-forwards" \
+  -H "Authorization: Bearer $CONSOLE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"protocol":"tcp","listen_port":"8080","target_port":"80","description":"HTTP alt"}'
+
+# 4. Inspect failed jobs and users who have not enabled 2FA
+curl -sS "$CONSOLE_URL/api/v1/jobs?status=failed" -H "Authorization: Bearer $CONSOLE_TOKEN"
+curl -sS "$CONSOLE_URL/api/v1/users?totp_enabled=false" -H "Authorization: Bearer $CONSOLE_TOKEN"</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="mcp-setup">
+        <h2>MCP Server setup (Streamable HTTP)</h2>
+        <p>The console embeds an official Model Context Protocol (MCP) server at <code>/mcp</code> using Streamable HTTP. Point any MCP-compatible client (Claude, Cursor, Droid, Windsurf) at <code>https://your-console-domain/mcp</code> with your Bearer token:</p>
+        <div class="code-wrap">
+          <pre><code>{
+  "mcpServers": {
+    "peaceful-cloud-console": {
+      "type": "http",
+      "url": "https://console.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer pcc_your_token_here"
+      }
+    }
+  }
+}</code></pre>
+        </div>
+        <p><strong>Safety tip:</strong> Use a <code>read</code>-scoped API token for read-only inspection agents (checking failed jobs, backups, metrics, or 2FA status), and reserve <code>write</code>-scoped tokens for agents authorized to launch instances or modify networking. Destructive tools are also annotated with <code>destructiveHint: true</code>.</p>
+      </section>
+
+      <section class="doc-section" id="mcp-tools">
+        <h2>MCP tool catalog</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Category</th><th>Tools</th><th>Access</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Instances &amp; Host</td>
+                <td><code>get_host_summary</code>, <code>list_images</code>, <code>list_instances</code>, <code>get_instance</code>, <code>get_instance_metrics</code>, <code>launch_instance</code>, <code>instance_action</code>, <code>update_instance_limits</code>, <code>rebuild_instance</code>, <code>delete_instance</code></td>
+                <td>Reads: any role · Writes: operator/admin + <code>write</code> scope</td>
+              </tr>
+              <tr>
+                <td>Domains &amp; Networking</td>
+                <td><code>list_domains</code>, <code>assign_domain</code>, <code>remove_domain</code>, <code>list_port_forwards</code>, <code>add_port_forward</code>, <code>remove_port_forward</code>, <code>list_dedicated_ips</code>, <code>assign_dedicated_ip</code>, <code>unassign_dedicated_ip</code></td>
+                <td>Dedicated IP assign/unassign: admin + <code>write</code> scope</td>
+              </tr>
+              <tr>
+                <td>Snapshots &amp; Backups</td>
+                <td><code>list_snapshots</code>, <code>create_snapshot</code>, <code>restore_snapshot</code>, <code>delete_snapshot</code>, <code>list_backups</code>, <code>create_backup</code>, <code>delete_backup</code>, <code>list_backup_destinations</code>, <code>check_backup_destination</code>, <code>prune_backup_destination</code>, <code>list_restic_snapshots</code>, <code>create_restic_backup</code>, <code>restore_restic_snapshot</code></td>
+                <td>Tenant-scoped; secrets redacted</td>
+              </tr>
+              <tr>
+                <td>Jobs, Activity &amp; Users/2FA</td>
+                <td><code>list_jobs</code>, <code>get_job</code>, <code>list_activity</code>, <code>list_users</code> (<code>without_2fa: true</code>), <code>user_security_audit</code></td>
+                <td><code>list_users</code> and <code>user_security_audit</code>: admin only</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Peaceful Cloud Console · REST API &amp; MCP Docs</div>
+      <div class="footer-links">
+        <a href="./index.html">Overview</a>
+        <a href="./installation.html">Installation</a>
+        <a href="./management.html">Management</a>
+        <a href="./api.html">API &amp; MCP</a>
+        <a href="./openapi.yaml">OpenAPI Spec</a>
+        <a href="https://github.com/PeacefullCloud/cloud-console" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./assets/site.js" defer></script>
+</body>
+</html>
